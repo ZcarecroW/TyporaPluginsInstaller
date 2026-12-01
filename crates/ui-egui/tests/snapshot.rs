@@ -89,6 +89,18 @@ fn window_states() {
     let mut setup = dark();
     setup.dialog = Some(Dialog::Setup);
     render(setup, window, 1.0, &dir.join("setup-dialog.png"));
+    let mut remove = app(fixture::active(), Appearance::Light, DockTab::Plugins);
+    remove.dialog = Some(Dialog::Remove);
+    render(remove, window, 1.0, &dir.join("remove-dialog-light.png"));
+
+    // Offline right after signing in: both looks failed, a retry is planned.
+    let offline = dark();
+    {
+        let mut c = App::lock(&offline.controller);
+        c.take(Outcome::CoreChecked(Err("No connection to the server could be made.".to_owned())));
+        c.take(Outcome::AppChecked(Err("No connection to the server could be made.".to_owned())));
+    }
+    render(offline, window, 1.0, &dir.join("offline.png"));
 
     render(dark(), [640.0, 460.0], 1.0, &dir.join("minimum.png"));
     render(dark(), window, 1.25, &dir.join("active-125.png"));

@@ -56,6 +56,7 @@ const MENU_RESTART: &str = "restart";
 const MENU_QUIT: &str = "quit";
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     let mut background = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -147,7 +148,12 @@ fn main() -> ExitCode {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport: window::chromeless(viewport), persist_window: true, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport: window::chromeless(viewport),
+        persist_window: true,
+        persistence_path: window_state_file(),
+        ..Default::default()
+    };
     let (tray_slot, creator_hwnd, creator_quit) = (tray.clone(), hwnd.clone(), quit.clone());
     let result = eframe::run_native(
         APP_ID,
@@ -193,6 +199,9 @@ fn main() -> ExitCode {
             *tray_slot.borrow_mut() = made;
             let mut app = App::new(cc, shared, services);
             app.start_hidden = background;
+            // Logged when the window first shows (not for a start in the notification area).
+            app.started = (!background).then_some(started);
+            log::info!("pluginkeeper: services ready, {} ms after the start", started.elapsed().as_millis());
             Ok(Box::new(app))
         }),
     );
@@ -330,6 +339,24 @@ fn update_notice(installed: Option<&Path>) -> Option<(String, bool)> {
             true,
         ))
     }
+}
+
+/// Where eframe keeps the window's place and size and the interface's preferences: beside the
+/// settings, in `%APPDATA%\Plugin Keeper for Typora\window.ron`. Versions before 0.2 let eframe
+/// pick `%APPDATA%\<app id>\data\app.ron`; that file is moved over once.
+fn window_state_file() -> Option<PathBuf> {
+    let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+    let file = appdata.join(pluginkeeper_engine::APP_FOLDER).join("window.ron");
+    let old_folder = appdata.join(APP_ID);
+    let old = old_folder.join("data").join("app.ron");
+    if old.is_file() && !file.exists() {
+        let moved = file.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok()) && std::fs::rename(&old, &file).is_ok();
+        if moved {
+            let _ = std::fs::remove_dir(old_folder.join("data"));
+            let _ = std::fs::remove_dir(&old_folder);
+        }
+    }
+    Some(file)
 }
 
 /// The icon Windows shows beside the app's notifications: written once into `%LOCALAPPDATA%`.

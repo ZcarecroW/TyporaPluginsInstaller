@@ -7,15 +7,17 @@ mod fixture;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{By, Queryable as _};
 use pluginkeeper_core::release::Version;
 use pluginkeeper_core::{RepairMode, UpdateMode};
 use pluginkeeper_engine::commands;
 use pluginkeeper_typora::status::Status;
 use pluginkeeper_ui_egui::backend::Outcome;
 use pluginkeeper_ui_egui::controller::Controller;
+use pluginkeeper_ui_egui::dialogs::Dialog;
 use pluginkeeper_ui_egui::{App, Backend, UiState};
 use serde_json::json;
 
@@ -182,6 +184,35 @@ fn updates_are_looked_for_on_schedule_unless_switched_off() {
     assert_eq!((asked(&jobs, "checkCore"), asked(&jobs, "checkApp")), (0, 0));
 }
 
+#[test]
+fn a_failed_look_for_updates_is_tried_again_soon_then_less_often_and_never_later_than_the_interval() {
+    let (mut c, _) = recording();
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    // How far from now a planned retry is.
+    let wait = |retry: Option<SystemTime>| retry.expect("a retry is planned").duration_since(SystemTime::now()).unwrap_or_default();
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        c.take(Outcome::CoreChecked(Err("No connection to the server could be made.".to_owned())));
+        waits.push(wait(c.live.core_retry));
+    }
+    assert!(waits[0] <= Duration::from_secs(60) && waits[0] > Duration::from_secs(30), "the first retry comes within a minute: {waits:?}");
+    assert!(waits.windows(2).all(|pair| pair[1] + Duration::from_secs(1) >= pair[0]), "then less often: {waits:?}");
+    assert!(waits[4] <= Duration::from_secs(60 * 60), "the regular interval is six hours, a retry comes hourly at most: {waits:?}");
+
+    c.take(Outcome::CoreChecked(Ok(fixture::release(Version::new(2, 10, 96)))));
+    assert_eq!(c.live.core_retry, None, "a look that works ends the retries");
+    c.take(Outcome::CoreChecked(Err("offline".to_owned())));
+    assert!(wait(c.live.core_retry) <= Duration::from_secs(60), "and the next failure starts again with a short wait");
+
+    // The same for this app's own releases; no retry is planned when looking is switched off.
+    c.take(Outcome::AppChecked(Err("offline".to_owned())));
+    assert!(wait(c.live.app_retry) <= Duration::from_secs(60));
+    c.run(commands::SET_CHECK_HOURS, json!({ "hours": 1 }));
+    c.run(commands::SET_CORE_UPDATES, json!({ "mode": "off" }));
+    c.take(Outcome::CoreChecked(Err("offline".to_owned())));
+    assert_eq!(c.live.core_retry, None);
+}
+
 // --- The window ---------------------------------------------------------------------------
 
 fn harness(status: Option<Status>) -> Harness<'static, App> {
@@ -280,4 +311,37 @@ fn like_the_system_follows_a_change_of_the_system_mode_and_a_chosen_look_wins() 
     harness.state_mut().ui.appearance = Appearance::Light;
     harness.run();
     assert_eq!(mode(&harness), Mode::Light, "a chosen look wins over the system's mode");
+}
+
+#[test]
+fn enter_does_not_remove_the_plugin_system_only_its_button_does() {
+    let mut harness = harness(Some(fixture::active()));
+    let repair = |harness: &Harness<'_, App>| App::lock(&harness.state().controller).session.document().repair;
+    harness.state_mut().dialog = Some(Dialog::Remove);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert!(harness.state().dialog.is_some(), "Enter leaves a dialog that takes something away open");
+    assert_eq!(repair(&harness), RepairMode::Auto, "and changes nothing");
+    harness.get(By::new().role(egui::Role::Button).label("Remove")).click();
+    harness.run();
+    assert!(harness.state().dialog.is_none());
+    assert_eq!(repair(&harness), RepairMode::Notify, "removing switches automatic repairs off, or they would put it straight back");
+}
+
+#[test]
+fn the_folder_field_shows_a_folder_set_elsewhere_while_nobody_types_in_it() {
+    let mut harness = harness(Some(fixture::active()));
+    harness.state_mut().dialog = Some(Dialog::Settings { folder: String::new() });
+    harness.run();
+    let shown =
+        |harness: &Harness<'_, App>| harness.get(By::new().role(egui::Role::TextInput).label("Leave empty to find Typora automatically.")).value();
+    assert_eq!(shown(&harness).as_deref().unwrap_or_default(), "");
+    // The command line (or an undo, or a reset) changes the setting while the dialog is open.
+    harness.state_mut().run(commands::SET_TYPORA_FOLDER, json!({ "folder": r"D:\Tools\Typora" }));
+    harness.run();
+    assert_eq!(shown(&harness).as_deref(), Some(r"D:\Tools\Typora"));
+    harness.state_mut().run(commands::UNDO, serde_json::Value::Null);
+    harness.run();
+    assert_eq!(shown(&harness).as_deref().unwrap_or_default(), "", "an undo shows in the field too");
 }

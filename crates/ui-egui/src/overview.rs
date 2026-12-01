@@ -38,21 +38,25 @@ struct Row {
 }
 
 pub fn show(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
-    let Some(status) = c.live.status.clone() else {
-        ui.centered_and_justified(|ui| {
-            ui.label(RichText::new(tr("Looking at Typora…")).color(t.text.muted));
-        });
-        return;
+    // The rows own their words, so the status is only borrowed while they are made.
+    let rows = {
+        let c: &Controller = c;
+        let Some(status) = c.live.status.as_ref() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(tr("Looking at Typora…")).color(t.text.muted));
+            });
+            return;
+        };
+        [
+            typora_row(status),
+            plugin_system_row(c, status),
+            loader_row(c, status),
+            link_row(status),
+            silent_row(c, status),
+            app_row(c, status),
+            autostart_row(c),
+        ]
     };
-    let rows = [
-        typora_row(&status),
-        plugin_system_row(c, &status),
-        loader_row(c, &status),
-        link_row(&status),
-        silent_row(c, &status),
-        app_row(c, &status),
-        autostart_row(c),
-    ];
     let mut clicked: Option<&'static str> = None;
     let mut switched: Option<(&'static str, bool)> = None;
     egui::ScrollArea::vertical().id_salt("overview").auto_shrink([false, false]).show(ui, |ui| {
@@ -143,7 +147,9 @@ fn draw_row(
             }
         } else if let Some((label, id)) = &row.action {
             let enabled = menus::enabled(app, c, id);
-            if ui.add_enabled_ui(enabled, |ui| widgets::button(ui, label, Variant::Secondary)).inner.clicked() {
+            // "Open folder" and "Try again" appear in more than one row: the name says which.
+            let name = format!("{label} ({})", row.title);
+            if ui.add_enabled_ui(enabled, |ui| widgets::button_named(ui, label, &name, Variant::Secondary)).inner.clicked() {
                 *clicked = Some(id);
             }
         }
@@ -279,7 +285,7 @@ fn app_row(c: &Controller, status: &Status) -> Row {
         Update::Installing(_) => (Some(Tone::Info), tr("Installing…").to_owned(), None),
         Update::UpToDate(..) => (Some(Tone::Good), tr("Up to date").to_owned(), None),
         Update::Checking => (None, tr("Looking for updates…").to_owned(), None),
-        Update::Failed(_) => (Some(Tone::Warn), tr("Could not look for updates").to_owned(), None),
+        Update::Failed(_) => (Some(Tone::Warn), tr("Could not look for updates").to_owned(), Some((tr("Try again").to_owned(), menus::CHECK_NOW))),
         Update::Unknown => (None, tr("Not looked yet").to_owned(), None),
     };
     Row { icon: Icon::Download, title, detail: detail.to_owned(), tone, status: text, action, switch: None }

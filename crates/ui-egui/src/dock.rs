@@ -18,6 +18,8 @@ const LIST_INDENT: f32 = 14.0;
 const BULLET_RADIUS: f32 = 2.0;
 /// Line height of the changelog's text, as a multiple of its size.
 const LINE_HEIGHT: f32 = 1.45;
+/// A plugin's description is cut after this many characters; the whole text shows on hover.
+const DESCRIPTION_CHARS: usize = 160;
 
 const TABS: [(DockTab, &str); 4] =
     [(DockTab::Plugins, "Plugins"), (DockTab::Changelog, "Changelog"), (DockTab::Backups, "Backups"), (DockTab::Log, "Log")];
@@ -48,6 +50,15 @@ pub fn show(app: &mut App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
             }
         });
     });
+}
+
+/// `text` cut after `limit` characters at a word's end, with an ellipsis, and whether it was cut.
+pub fn capped(text: &str, limit: usize) -> (String, bool) {
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(limit) else { return (text.to_owned(), false) };
+    let head = &text[..end];
+    let head = head.rfind(char::is_whitespace).filter(|space| *space > limit / 2).map_or(head, |space| &head[..space]);
+    (format!("{}…", head.trim_end()), true)
 }
 
 fn faint(text: impl Into<String>, t: &Tokens) -> RichText {
@@ -100,19 +111,33 @@ fn plugins(app: &mut App, c: &Controller, ui: &mut Ui, t: &Tokens) {
             });
         });
         if !manifest.description.is_empty() {
-            wrapped(ui, RichText::new(&manifest.description).size(t.font.label).color(t.text.muted));
+            // A plugin's own text, of any length: a few lines here, all of it on hover.
+            let (shown, cut) = capped(&manifest.description, DESCRIPTION_CHARS);
+            let label = ui.add(egui::Label::new(RichText::new(shown).size(t.font.label).color(t.text.muted)).wrap());
+            if cut {
+                label.on_hover_text(&manifest.description);
+            }
         }
         ui.horizontal(|ui| {
             if !manifest.author.is_empty() {
                 ui.label(faint(trf("by {author}", &[("author", &manifest.author)]), t));
             }
+            // Every plugin has these two links: the names say whose they are.
+            let named = |response: egui::Response, name: String| {
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &name));
+                response
+            };
             if let (Some(repo), Some(open)) = (&manifest.repo, &app.services.open)
-                && ui.link(RichText::new(tr("Repository")).size(t.font.caption)).on_hover_text(repo).clicked()
+                && named(
+                    ui.link(RichText::new(tr("Repository")).size(t.font.caption)).on_hover_text(repo),
+                    trf("Repository of {name}", &[("name", &manifest.name)]),
+                )
+                .clicked()
             {
                 open(repo);
             }
             if let Some(open) = &app.services.open
-                && ui.link(RichText::new(tr("Folder")).size(t.font.caption)).clicked()
+                && named(ui.link(RichText::new(tr("Folder")).size(t.font.caption)), trf("Folder of {name}", &[("name", &manifest.name)])).clicked()
             {
                 open(&plugin.folder.to_string_lossy());
             }
@@ -126,7 +151,7 @@ fn changelog(app: &App, c: &Controller, ui: &mut Ui, t: &Tokens) {
     let blocks = match &c.live.changelog {
         Loadable::Idle | Loadable::Loading => {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(t.size.icon_sm));
+                widgets::spinner(ui, t.size.icon_sm);
                 ui.label(faint(tr("Loading the changelog from GitHub…"), t));
             });
             return;
@@ -139,31 +164,62 @@ fn changelog(app: &App, c: &Controller, ui: &mut Ui, t: &Tokens) {
     };
     let installed =
         c.live.status.as_ref().and_then(|status| status.installed.as_ref()).map(|installed| format!("v{}", installed.loader.core_version));
-    for block in blocks {
-        match block {
-            // The document's own title ("Changelog") repeats the tab.
-            Block::Heading(1, _) => {}
-            Block::Heading(_, spans) => {
-                ui.add_space(t.space.item);
-                ui.horizontal(|ui| {
-                    let text = pluginkeeper_core::markdown::plain(spans);
-                    ui.label(RichText::new(&text).family(theme::semibold()).size(t.font.title));
-                    if installed.as_deref() == Some(text.trim()) {
-                        widgets::status_dot(ui, Some(Tone::Good), tr("installed"));
-                    }
-                });
-            }
-            Block::Item { depth, spans } => {
-                ui.horizontal_top(|ui| {
-                    ui.add_space(f32::from(*depth) * LIST_INDENT);
-                    // The bullet is drawn, not a glyph: every font has a circle.
-                    let (mark, _) = ui.allocate_exact_size(vec2(LIST_INDENT, t.font.label + 4.0), Sense::hover());
-                    ui.painter().circle_filled(egui::pos2(mark.center().x, mark.top() + (t.font.label + 4.0) / 2.0), BULLET_RADIUS, t.text.faint);
-                    inline(app, ui, spans, t);
-                });
-            }
-            Block::Paragraph(spans) => inline(app, ui, spans, t),
+    // The changelog runs to hundreds of entries: laying all of them out took 6 ms a frame and a
+    // third of a core while scrolling. A block out of view is skipped with the height it had
+    // when it was last drawn at this width.
+    let id = egui::Id::unique("changelog-heights");
+    let key = (blocks.as_ptr() as usize, blocks.len(), ui.available_width().round() as i32, t.font.label.to_bits());
+    let mut heights = ui.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<BlockHeights>(id)));
+    if heights.key != key {
+        heights = BlockHeights { key, heights: vec![None; blocks.len()] };
+    }
+    let width = ui.available_width();
+    for (block, height) in blocks.iter().zip(heights.heights.iter_mut()) {
+        if let Some(known) = *height
+            && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, vec2(width, known)))
+        {
+            ui.add_space(known);
+            continue;
         }
+        let top = ui.cursor().top();
+        changelog_block(app, ui, t, block, installed.as_deref());
+        *height = Some(ui.cursor().top() - top);
+    }
+    ui.data_mut(|data| data.insert_temp(id, heights));
+}
+
+/// The changelog's block heights (see [`changelog`]), valid for one key: the blocks, the width
+/// and the text size.
+#[derive(Clone, Default)]
+struct BlockHeights {
+    key: (usize, usize, i32, u32),
+    heights: Vec<Option<f32>>,
+}
+
+fn changelog_block(app: &App, ui: &mut Ui, t: &Tokens, block: &Block, installed: Option<&str>) {
+    match block {
+        // The document's own title ("Changelog") repeats the tab.
+        Block::Heading(1, _) => {}
+        Block::Heading(_, spans) => {
+            ui.add_space(t.space.item);
+            ui.horizontal(|ui| {
+                let text = pluginkeeper_core::markdown::plain(spans);
+                ui.label(RichText::new(&text).family(theme::semibold()).size(t.font.title));
+                if installed == Some(text.trim()) {
+                    widgets::status_dot(ui, Some(Tone::Good), tr("installed"));
+                }
+            });
+        }
+        Block::Item { depth, spans } => {
+            ui.horizontal_top(|ui| {
+                ui.add_space(f32::from(*depth) * LIST_INDENT);
+                // The bullet is drawn, not a glyph: every font has a circle.
+                let (mark, _) = ui.allocate_exact_size(vec2(LIST_INDENT, t.font.label + 4.0), Sense::hover());
+                ui.painter().circle_filled(egui::pos2(mark.center().x, mark.top() + (t.font.label + 4.0) / 2.0), BULLET_RADIUS, t.text.faint);
+                inline(app, ui, spans, t);
+            });
+        }
+        Block::Paragraph(spans) => inline(app, ui, spans, t),
     }
 }
 
@@ -225,7 +281,8 @@ fn backups(app: &mut App, c: &Controller, ui: &mut Ui, t: &Tokens) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fits = backup.typora_version == current;
                 let idle = c.live.work.is_none();
-                let response = ui.add_enabled_ui(fits && idle, |ui| widgets::button(ui, tr("Restore…"), Variant::Secondary)).inner;
+                let name = trf("Restore {name}", &[("name", &backup.name)]);
+                let response = ui.add_enabled_ui(fits && idle, |ui| widgets::button_named(ui, tr("Restore…"), &name, Variant::Secondary)).inner;
                 let response = if fits { response } else { response.on_disabled_hover_text(tr("This copy belongs to another Typora version.")) };
                 if response.clicked() {
                     restore = Some(backup.name.clone());

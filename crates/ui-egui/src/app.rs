@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
 use serde::{Deserialize, Serialize};
@@ -28,12 +29,28 @@ const TOAST_SECONDS: f64 = 5.0;
 const TOAST_OFFSET: f32 = 48.0;
 /// The frame at which a window that starts hidden is hidden: the first one after it appeared.
 const FRAMES_BEFORE_HIDING: u8 = 2;
-/// The window redraws at least this often while it is shown.
-const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The window redraws at least this often while it is shown (a hidden window is looked after by
+/// the desktop binary's upkeep thread and draws nothing).
+const HEARTBEAT: Duration = Duration::from_secs(2);
 /// Below this window width the toolbar's buttons show icons only.
 const TOOLBAR_COMPACT_BELOW: f32 = 900.0;
 /// Below this window width the dock is hidden to leave room for the overview.
 const DOCK_HIDDEN_BELOW: f32 = 720.0;
+/// The shortest time between two frame starts: 60 frames a second, what most screens show.
+///
+/// egui asks for a frame for every mouse move (and one more after it) and relies on vsync to
+/// wait, which does not hold here: with OpenGL on Windows, a mouse that reports 1000 times a
+/// second drew 1074 frames a second and took 132 % of a core. Measured on a 60 Hz screen with
+/// an NVIDIA card (`PLUGINKEEPER_FRAME_STATS`): with this limit 59 frames and 9-11 % of a core
+/// while the mouse moves over the window; with 120 frames a second (8.3 ms), 116 frames and
+/// 18-20 %, because each frame after a pause costs the graphics driver more. A status window
+/// gains nothing from more frames than the screen shows.
+const MIN_FRAME: Duration = Duration::from_micros(16_667);
+/// With this environment variable set, the window logs how many frames it drew and what they
+/// cost, every [`STATS_EVERY`], and every frame slower than [`SLOW_FRAME`].
+pub const FRAME_STATS_VARIABLE: &str = "PLUGINKEEPER_FRAME_STATS";
+const STATS_EVERY: Duration = Duration::from_secs(5);
+const SLOW_FRAME: Duration = Duration::from_millis(50);
 
 /// The dock's tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +120,51 @@ pub struct App {
     frames: u8,
     /// The window is really closing, not hiding.
     quitting: bool,
+    /// When the last frame started (see [`MIN_FRAME`]), and how long that frame waited for it.
+    last_frame: Option<Instant>,
+    slept: Duration,
+    /// Frame statistics, when asked for with [`FRAME_STATS_VARIABLE`].
+    stats: Option<FrameStats>,
+    /// When the process started, to log how long the window took; taken by the first frame.
+    pub started: Option<Instant>,
+}
+
+/// Counts frames and their cost for the log (see [`FRAME_STATS_VARIABLE`]).
+struct FrameStats {
+    since: Instant,
+    frames: u32,
+    busy: Duration,
+    slowest: Duration,
+}
+
+impl FrameStats {
+    fn new() -> Self {
+        Self { since: Instant::now(), frames: 0, busy: Duration::ZERO, slowest: Duration::ZERO }
+    }
+
+    /// Adds one frame that cost `work`, and logs a summary when one is due.
+    fn record(&mut self, work: Duration) {
+        self.frames += 1;
+        self.busy += work;
+        self.slowest = self.slowest.max(work);
+        if work > SLOW_FRAME {
+            log::info!("pluginkeeper: slow frame: {:.1} ms", work.as_secs_f64() * 1000.0);
+        }
+        let span = self.since.elapsed();
+        if span >= STATS_EVERY {
+            let average = if self.frames == 0 { 0.0 } else { self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames) };
+            log::info!(
+                "pluginkeeper: frames: {} in {:.1} s ({:.0} a second), {:.2} ms average, {:.2} ms slowest, {:.1} % of one core",
+                self.frames,
+                span.as_secs_f64(),
+                f64::from(self.frames) / span.as_secs_f64(),
+                average,
+                self.slowest.as_secs_f64() * 1000.0,
+                self.busy.as_secs_f64() / span.as_secs_f64() * 100.0,
+            );
+            *self = Self::new();
+        }
+    }
 }
 
 impl App {
@@ -131,7 +193,22 @@ impl App {
             start_hidden: false,
             frames: 0,
             quitting: false,
+            last_frame: None,
+            slept: Duration::ZERO,
+            stats: std::env::var_os(FRAME_STATS_VARIABLE).is_some().then(FrameStats::new),
+            started: None,
         }
+    }
+
+    /// Waits so that frames start at most every [`MIN_FRAME`], and returns how long it waited.
+    fn pace(&mut self) -> Duration {
+        let wait =
+            self.last_frame.map(|last| last.elapsed()).filter(|elapsed| *elapsed < MIN_FRAME).map_or(Duration::ZERO, |elapsed| MIN_FRAME - elapsed);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        self.last_frame = Some(Instant::now());
+        wait
     }
 
     /// The controller, for this frame. A panic elsewhere while it was locked leaves plain data.
@@ -177,10 +254,17 @@ impl App {
         } else if self.start_hidden {
             ctx.request_repaint();
         }
-        ctx.request_repaint_after(HEARTBEAT);
+        let visible = !self.start_hidden && self.services.visible.as_ref().is_none_or(|visible| visible());
+        // A hidden window asks for no frames: the upkeep thread looks after the controller then.
+        if visible || self.quitting {
+            ctx.request_repaint_after(HEARTBEAT);
+        }
+        if visible && let Some(started) = self.started.take() {
+            log::info!("pluginkeeper: the window is ready, {} ms after the start", started.elapsed().as_millis());
+        }
         let controller = self.controller.clone();
         let mut c = Self::lock(&controller);
-        c.window_visible = !self.start_hidden && self.services.visible.as_ref().is_none_or(|visible| visible());
+        c.window_visible = visible;
         c.tick();
         let now = ctx.input(|input| input.time);
         for (message, error) in c.live.notices.drain(..) {
@@ -303,7 +387,9 @@ impl App {
                 (Icon::Restart, "Restart Typora", "Restart Typora so it loads the plugin system", menus::RESTART_TYPORA),
                 (Icon::Folder, "Plugin folder", "Open the plugin folder", menus::OPEN_PLUGIN_FOLDER),
             ];
-            for (icon, short, long, id) in buttons {
+            let primary = primary_action(c).map(|(_, _, id)| id);
+            // The main button already offers it (Restart Typora): not twice side by side.
+            for (icon, short, long, id) in buttons.into_iter().filter(|button| Some(button.3) != primary) {
                 let enabled = menus::enabled(self, c, id);
                 let clicked = ui
                     .add_enabled_ui(enabled, |ui| {
@@ -322,7 +408,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(t.space.pad_panel);
                 if let Some(work) = &c.live.work {
-                    ui.add(egui::Spinner::new().size(t.size.icon_sm));
+                    widgets::spinner(ui, t.size.icon_sm);
                     ui.label(RichText::new(work_text(work)).size(t.font.label).color(t.text.muted));
                 }
             });
@@ -438,11 +524,7 @@ fn banner(c: &Controller) -> Option<Notice> {
         return Some((Tone::Warn, text, vec![("Repair", menus::REPAIR)]));
     }
     if let Some(reason) = &c.restart_reason {
-        return Some((
-            Tone::Info,
-            trf("{reason} Restart Typora to load it.", &[("reason", reason)]),
-            vec![("Restart Typora", menus::RESTART_TYPORA)],
-        ));
+        return Some((Tone::Info, trf("{reason} Restart Typora to load it.", &[("reason", reason)]), vec![("Restart now", menus::RESTART_TYPORA)]));
     }
     if let Some(release) = c.live.core.available() {
         return Some((
@@ -481,6 +563,12 @@ fn status_bar(c: &Controller, ui: &mut Ui, t: &Tokens) {
         separator(ui, t);
         let checked = match (&c.live.core, c.live.checked_core) {
             (Update::Checking, _) => tr("Looking for updates…").to_owned(),
+            (Update::Failed(_), Some(when)) => match c.live.core_retry {
+                Some(retry) => {
+                    trf("Could not look for updates at {time}; trying again at {retry}", &[("time", &clock(when)), ("retry", &clock(retry))])
+                }
+                None => trf("Could not look for updates at {time}", &[("time", &clock(when))]),
+            },
             (_, Some(when)) => trf("Last looked for updates at {time}", &[("time", &clock(when))]),
             _ => tr("Not looked for updates yet").to_owned(),
         };
@@ -509,7 +597,13 @@ pub fn clock(time: std::time::SystemTime) -> String {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // eframe reports the previous frame's time, which includes the wait at its start.
+        let waited = self.slept;
+        self.slept = self.pace();
+        if let (Some(stats), Some(seconds)) = (self.stats.as_mut(), frame.info().cpu_usage) {
+            stats.record(Duration::from_secs_f32(seconds.max(0.0)).saturating_sub(waited));
+        }
         self.step(ctx);
     }
 

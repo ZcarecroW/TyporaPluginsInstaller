@@ -18,7 +18,7 @@ Plugins themselves are still installed, switched on and updated inside Typora (p
 ## Install
 
 1. Download `pluginkeeper-<version>-windows-x64.msi` from the [releases](https://github.com/ZcarecroW/TyporaPluginsInstaller/releases). The files are not code-signed, so Windows SmartScreen asks once whether to run it.
-2. Run it. Plugin Keeper starts when the installation is done.
+2. Run it. The first page shows the licence and offers a desktop shortcut. Plugin Keeper starts when the installation is done.
 3. Click **Install plugin system**. Windows asks once for administrator rights: Typora lies under `Program Files`, and its `window.html` can only be changed with them. The same prompt sets up *silent repairs*: afterwards, putting the loader back after a Typora update and installing new versions of Plugin Keeper need no prompt at all.
 4. Restart Typora. A ribbon on the left and file tabs above the editor mean the plugin system is active.
 
@@ -34,6 +34,7 @@ Requirements: Windows 10 or 11 (64-bit), Typora 1.4 or newer (tested with 1.14.1
 | `HKCU\…\CurrentVersion\Run` | "Plugin Keeper for Typora" (if *Start with Windows* is on) | Start at sign-in, in the notification area |
 | Task Scheduler | Three tasks named "Plugin Keeper for Typora - …" (only if silent repairs are set up) | Repairs and updates without a prompt; see below |
 | `%APPDATA%\Plugin Keeper for Typora\settings.json` | The settings | |
+| `%APPDATA%\Plugin Keeper for Typora\window.ron` | The window's place and size, appearance, open tab | |
 | `%LOCALAPPDATA%\Plugin Keeper for Typora` | The app's log | |
 
 Uninstalling Plugin Keeper (Windows Settings → Apps) removes its files, tasks, autostart entry, backups and logs. It leaves the plugin system in Typora working; use **Plugins → Remove the plugin system from Typora…** first if it should go too. Removing it takes the loader out of `window.html` and removes the junction; your plugins and their settings stay, so installing again brings everything back.
@@ -48,7 +49,7 @@ Uninstalling Plugin Keeper (Windows Settings → Apps) removes its files, tasks,
 | Offer to restart Typora | On · Off: a notification with a *Restart Typora* button when a change needs a restart |
 | Start with Windows | On · Off |
 | Plugin Keeper updates | Install automatically · Tell me · Don't look |
-| Look for updates | every 1, 3, **6**, 12 or 24 hours (and when Typora starts) |
+| Look for updates | every 1, 3, **6**, 12 or 24 hours (and when Typora starts). A look that fails (no network yet after signing in) is tried again after 1, 5, 15 and then every 60 minutes |
 | Typora's folder | Found automatically; set it for a Typora in an unusual place |
 
 Restarting Typora closes its windows the way their close button does: Typora asks about unsaved documents as usual. Which documents reopen is decided by Typora's own setting (*General → On Launch*).
@@ -92,6 +93,8 @@ packaging\windows\package.ps1      # release build, portable zip, MSI (needs the
 ```
 
 `docs/architecture.md` explains the crates; `AGENTS.md` holds the rules for changes.
+
+The app is meant to be light: in the notification area it uses well under 1 % of one CPU core, with the window open and idle about the same, and it never draws more than 60 frames a second (otherwise a mouse that reports 1000 times a second makes an egui window draw a thousand, and take more than a whole CPU core while the mouse moves over it). To see what frames cost, start it with `PLUGINKEEPER_FRAME_STATS=1`: the log (`%LOCALAPPDATA%\Plugin Keeper for Typora\pluginkeeper.log`) then gets a line every five seconds.
 
 ## Licence
 

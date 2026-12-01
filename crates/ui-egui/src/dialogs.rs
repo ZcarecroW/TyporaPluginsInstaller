@@ -1,7 +1,8 @@
 //! The dialogs. One is open at a time; while it is, menus and shortcuts are off.
 //!
 //! Every dialog is drawn by [`frame`]: the same surface, padding and width, a title, a footer of
-//! fixed height. Escape or a click beside the dialog cancels, Enter takes the primary action.
+//! fixed height. Escape or a click beside the dialog cancels. Enter takes the primary action, but
+//! never one that takes something away: Remove and Restore need their button.
 
 use egui::{Align, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
 use pluginkeeper_core::{OnTyporaStart, RepairMode, UpdateMode};
@@ -119,7 +120,7 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                     "The tasks run only the installed Plugin Keeper, which only administrators can change, with fixed arguments. Uninstalling Plugin Keeper removes them.",
                 ),
             ],
-            tr("Set up"),
+            (tr("Set up"), Variant::Primary),
             || c.setup(),
         ),
         Dialog::Remove => confirm(
@@ -133,7 +134,7 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                 ),
                 tr("Windows may ask for administrator rights."),
             ],
-            tr("Remove"),
+            (tr("Remove"), Variant::Danger),
             || {
                 if c.session.document().repair == RepairMode::Auto {
                     // Otherwise the next look would put it straight back.
@@ -156,7 +157,7 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                     ),
                     tr("Windows may ask for administrator rights."),
                 ],
-                tr("Restore"),
+                (tr("Restore"), Variant::Danger),
                 || {
                     if c.session.document().repair == RepairMode::Auto {
                         c.run(commands::SET_REPAIR, json!({ "mode": "notify" }));
@@ -172,13 +173,23 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
     }
 }
 
-/// A question with Cancel and one action. Returns whether the dialog stays open.
-fn confirm(ctx: &egui::Context, t: &Tokens, id: &'static str, title: &str, lines: &[&str], action: &str, then: impl FnOnce()) -> bool {
+/// A question with Cancel and one action (its label and how it looks). Returns whether the
+/// dialog stays open. Enter presses the action only when it is [`Variant::Primary`]: a
+/// [`Variant::Danger`] one needs a click.
+fn confirm(
+    ctx: &egui::Context,
+    t: &Tokens,
+    id: &'static str,
+    title: &str,
+    lines: &[&str],
+    (action, variant): (&str, Variant),
+    then: impl FnOnce(),
+) -> bool {
     let outcome = frame(ctx, t, id, title, t.size.dialog_width, |ui| {
         for line in lines {
             text(ui, t, line);
         }
-        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (action, Variant::Primary, true)], true).map(|index| index == 1)
+        footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (action, variant, true)], true).map(|index| index == 1)
     });
     match outcome {
         Outcome::Open => true,
@@ -328,7 +339,13 @@ fn settings_body(c: &mut Controller, ui: &mut Ui, t: &Tokens, appearance: &mut A
     let label = ui.label(RichText::new(tr("Leave empty to find Typora automatically.")).size(t.font.caption).color(t.text.faint));
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 2.0 * t.size.dialog_button).max(120.0);
-        let field = widgets::text_field(ui, folder, label.id, true, width);
+        let id = ui.make_persistent_id("typora-folder");
+        // The typed text lives only while the field has focus; otherwise it shows the setting as it
+        // is now (a reset, an undo or the command line may have changed it).
+        if !ui.memory(|memory| memory.has_focus(id)) {
+            *folder = settings.typora_folder.clone().unwrap_or_default();
+        }
+        let field = widgets::text_field(ui, folder, id, label.id, true, width);
         if field.gained_focus() {
             c.session.begin_gesture();
         }
@@ -355,7 +372,6 @@ fn settings_body(c: &mut Controller, ui: &mut Ui, t: &Tokens, appearance: &mut A
     ui.add_space(t.space.item);
     if widgets::button(ui, tr("Reset all settings"), Variant::Ghost).clicked() {
         c.run(commands::RESET, Value::Null);
-        folder.clear();
     }
 }
 

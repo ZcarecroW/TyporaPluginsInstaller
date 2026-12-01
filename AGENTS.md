@@ -23,16 +23,18 @@ A crate depends only on strictly lower layers, and nothing below `ui-egui` uses 
 
 1. **Every change to the settings is an engine command** (`crates/engine/src/commands.rs`). Steps on the system (install, repair, restart Typora) are controller methods reached through `ui.*` ids in `crates/ui-egui/src/menus.rs`, and CLI subcommands; both call the same `typora` functions.
 2. **Command ids are stable API.** Rename labels freely, never ids.
-3. **The frame never blocks.** Network, the elevated steps and restarting Typora go through `Backend` (a job for the worker, an `Outcome` on a later frame).
+3. **The frame never blocks, costs almost nothing, and frames are rationed.** Network, the elevated steps and restarting Typora go through `Backend` (a job for the worker, an `Outcome` on a later frame). Nothing per frame clones or sums big state (`Status`, the changelog): borrow it. Frames start at most every 16.7 ms (`App::pace`, measured: see its comment); a hidden window asks for none; nothing calls `request_repaint()` without a reason that ends (use `widgets::spinner`, not egui's, which asks for every frame). Measure with `PLUGINKEEPER_FRAME_STATS=1` (the log gets frames per five seconds and their cost).
 4. **Elevated code takes nothing it did not find itself.** An `--elevated-*` step gets one fixed argument (a backup's name at most, checked), finds Typora only through its machine-wide registration under Program Files, and writes only `window.html` there and files in the installation folder. Scheduled tasks are registered only for the MSI-installed copy.
 5. **Leave the user's things alone.** In the plugin folder only `loader.js`, `loader.json` and version folders are written or removed; never `plugins\`, `settings\` or anything else. `window.html` is backed up before its first change and written atomically, as UTF-8 with its byte order mark kept as found.
 6. **No surprise prompts.** A UAC prompt appears only after a click; automatic repairs use the task or the direct route, else they notify.
 7. **Colours and sizes come from `theme::Tokens`.** Icons are drawn at 16 or 24 points through `icons::paint`; a new icon comes in both grids (`assets/icons/` Nucleo Core 24, `assets/icons/16/` Nucleo Classic 16), the same motif, and is counted in `ATTRIBUTION.md` (at most 100 Nucleo icons in this public repository).
 8. **Text goes through `tr("English text")`.** Only glyphs every font has: no arrows or bullets as text (egui's fallback font lacks them and panics).
-9. **Every control has a role and a name** in the accessibility tree, works by keyboard, and shows focus.
+9. **Every control has a role and a name** in the accessibility tree, works by keyboard, and shows focus. Names are distinct: a short label that repeats ("Open folder" in two rows, "Restore…" per backup) gets a longer name (`widgets::button_named`).
 10. **Non-test code does not panic.** Files, archives, GitHub's answers and command parameters are untrusted: check sizes and ranges first.
 11. **Do not present partial or placeholder behaviour as success.**
 12. **Tests earn their place**: the controller's decisions (with `Backend::recording`), the loader tag, archives, backups, releases. Tests never touch the real Typora, the real registry outside `HKCU\Software\PluginKeeperTest`, or need administrator rights.
+13. **Fields show the value as it is now.** A text field's typed text (its draft) lives only while it has focus; otherwise it shows the setting, which undo, a reset or the CLI may have changed. Typed text is applied as typed, not on losing focus.
+14. **Enter never confirms a dialog that takes something away** (Remove, Restore): its button is `Variant::Danger` and needs a click.
 
 ## Checks
 

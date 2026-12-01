@@ -18,6 +18,13 @@ const SLIDER_GROOVE: f32 = 3.0;
 const SLIDER_KNOB: f32 = 6.0;
 /// Seconds a hover, press or switch change takes.
 const MOTION_FAST: f32 = 0.08;
+/// Time between two pictures of the spinner: it turns smoothly enough at 30 a second, and asks
+/// for no more frames than that while something runs (egui's own spinner asks for every frame).
+const SPINNER_STEP: std::time::Duration = std::time::Duration::from_millis(33);
+/// Line width of the spinner's arc.
+const SPINNER_LINE: f32 = 2.0;
+/// Points on the spinner's arc.
+const SPINNER_POINTS: usize = 24;
 
 /// How loud a push button is. At most one primary per surface.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +35,9 @@ pub enum Variant {
     Secondary,
     /// No fill until hovered.
     Ghost,
+    /// The bad status colours, for an action that takes something away. Never the default
+    /// button: Enter does not press it.
+    Danger,
 }
 
 fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: CornerRadius, tokens: &Tokens) {
@@ -53,6 +63,10 @@ fn button_colors(tokens: &Tokens, variant: Variant, response: &Response, enabled
         }
         Variant::Secondary => (pick(tokens.surface.control, tokens.state.hover, tokens.state.pressed), tokens.line.control_edge, tokens.text.normal),
         Variant::Ghost => (pick(Color32::TRANSPARENT, tokens.state.hover, tokens.state.pressed), Color32::TRANSPARENT, tokens.text.normal),
+        Variant::Danger => {
+            let bad = &tokens.status.bad;
+            (pick(bad.bg, bad.border, bad.border), bad.border, bad.fg)
+        }
     };
     if enabled { (fill, edge, ink) } else { (tokens.surface.panel, tokens.line.divider, tokens.text.disabled) }
 }
@@ -64,6 +78,16 @@ pub fn button(ui: &mut Ui, label: &str, variant: Variant) -> Response {
 
 /// A pill-shaped push button that is at least `least_width` wide: a dialog's footer buttons.
 pub fn button_at_least(ui: &mut Ui, label: &str, variant: Variant, least_width: f32) -> Response {
+    push_button(ui, label, label, variant, least_width)
+}
+
+/// A push button that shows `label` and tells assistive technology `name`: for buttons whose
+/// short label repeats on the screen ("Open folder" in two rows), so each has its own name.
+pub fn button_named(ui: &mut Ui, label: &str, name: &str, variant: Variant) -> Response {
+    push_button(ui, label, name, variant, 0.0)
+}
+
+fn push_button(ui: &mut Ui, label: &str, name: &str, variant: Variant, least_width: f32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let enabled = ui.is_enabled();
     let font = FontId::new(tokens.font.label, egui::FontFamily::Proportional);
@@ -76,7 +100,7 @@ pub fn button_at_least(ui: &mut Ui, label: &str, variant: Variant, least_width: 
     ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
     focus_ring(ui, &response, rect, radius, &tokens);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     response
 }
 
@@ -128,6 +152,30 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, side: f32, on: bool) ->
     focus_ring(ui, &response, rect, radius, &tokens);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
     response.on_hover_text(label)
+}
+
+/// A turning arc that says "working". Text beside it says on what. It asks for the next frame
+/// after [`SPINNER_STEP`], not at once, so a long wait costs few frames.
+pub fn spinner(ui: &mut Ui, side: f32) -> Response {
+    let tokens = Tokens::get(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let time = ui.input(|input| input.time);
+        // One turn a second; the arc grows and shrinks as it turns.
+        let start = time * std::f64::consts::TAU;
+        let sweep = (0.25 + 0.5 * (0.5 + 0.5 * time.sin())) * std::f64::consts::TAU;
+        let radius = side / 2.0 - SPINNER_LINE;
+        let points: Vec<egui::Pos2> = (0..=SPINNER_POINTS)
+            .map(|index| {
+                let angle = start + sweep * index as f64 / SPINNER_POINTS as f64;
+                rect.center() + radius * vec2(angle.cos() as f32, angle.sin() as f32)
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(points, Stroke::new(SPINNER_LINE, tokens.text.muted)));
+        ui.ctx().request_repaint_after(SPINNER_STEP);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Working"));
+    response
 }
 
 /// An on/off switch: a pill with a knob, filled with the accent when on. Returns the response;
@@ -347,7 +395,7 @@ pub fn elided(ui: &Ui, text: &str, font: FontId, ink: Color32, width: f32) -> st
 
 /// A single-line text field in the house style, named by the label beside it. `mono` is for
 /// numbers and codes.
-pub fn text_field(ui: &mut Ui, text: &mut String, labelled_by: egui::Id, mono: bool, width: f32) -> Response {
+pub fn text_field(ui: &mut Ui, text: &mut String, id: egui::Id, labelled_by: egui::Id, mono: bool, width: f32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let font =
         if mono { FontId::new(tokens.font.mono, egui::FontFamily::Monospace) } else { FontId::new(tokens.font.body, egui::FontFamily::Proportional) };
@@ -355,7 +403,7 @@ pub fn text_field(ui: &mut Ui, text: &mut String, labelled_by: egui::Id, mono: b
         .scope(|ui| {
             // The house focus ring below is the focus cue; the field's own edge stays as it is.
             ui.visuals_mut().selection.stroke = Stroke::new(1.0, tokens.line.control_edge);
-            ui.add(egui::TextEdit::singleline(text).desired_width(width).font(font).align(Align2::LEFT_CENTER))
+            ui.add(egui::TextEdit::singleline(text).id(id).desired_width(width).font(font).align(Align2::LEFT_CENTER))
         })
         .inner
         .labelled_by(labelled_by);

@@ -50,7 +50,9 @@ Three things can break, and the overview shows one row for each: the files (`Ins
 
 `Controller::upkeep` decides, in this order: scheduled checks (every *n* hours, and when Typora starts if the last look is older than an hour); installing a new plugin system (setting *Install*); putting the loader back once when it went missing (setting *Auto*, only by a route that needs no prompt; otherwise a notification offers *Repair*); installing a new Plugin Keeper while the window is hidden. A change made while Typora runs sets `restart_reason` and, with the window hidden, sends a notification with a *Restart Typora* button.
 
-A hidden window draws no frames: the desktop binary's upkeep thread calls `Controller::tick` every two seconds while the window is hidden, and shows it when the controller asks (`take_show_request`).
+A hidden window draws no frames and asks for none: the desktop binary's upkeep thread calls `Controller::tick` every two seconds while the window is hidden, and shows it when the controller asks (`take_show_request`).
+
+A failed look for updates (no network yet right after signing in, a firewall prompt) is tried again after 1, 5, 15 and then every 60 minutes, never later than the regular interval (`RETRY_AFTER`); the status bar says when. A look that works ends the retries.
 
 ## Rights
 
@@ -69,6 +71,10 @@ An elevated step takes no input from the user's side except its fixed argument (
 ## The window
 
 ArtCraft suite look (tokens in `theme.rs`), app-drawn title bar with the menu, toolbar with the one primary action for the current state, a banner for what needs the user, the overview rows, a dock (plugins, changelog, backups, log) and a status bar. Text in Segoe UI and Consolas from the Windows font folder; Nucleo icons in a 24 and a 16 px grid, snapped to whole pixels at every display scaling (`icons.rs`).
+
+Frames are cheap and rationed. egui asks for a frame for every mouse move and while something animates (a hover fade, smooth scrolling), and relies on vsync to wait, which does not hold with OpenGL on Windows: a 1000 Hz mouse drew 1074 frames a second. `App::pace` makes frames start at most every 16.7 ms (60 a second); a limit of 120 a second cost twice the CPU on a 60 Hz screen for frames nobody saw. While the window is shown it asks for a frame every two seconds (`HEARTBEAT`) and when the backend reports; hidden, for none. The spinner (`widgets::spinner`) asks for 30 frames a second, not for every one. A frame borrows what it shows (no copy of `Status`). `PLUGINKEEPER_FRAME_STATS=1` logs frames per five seconds, their average and slowest cost, and every frame over 50 ms; the log also says how long the window took to appear after the start.
+
+eframe keeps the window's place and the interface preferences in `%APPDATA%\Plugin Keeper for Typora\window.ron` (`NativeOptions::persistence_path`), beside the settings; 0.1 kept them under `%APPDATA%\dev.zcarecrow.pluginkeeper`, which 0.2 moves over once.
 
 ## What is not automated
 

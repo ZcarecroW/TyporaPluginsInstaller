@@ -26,6 +26,10 @@ use crate::i18n::{tr, trf};
 
 /// The first update checks come this long after the start, when the network has settled.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
+/// After a failed look for updates, the next one comes after these waits, one per failure in a
+/// row (the last repeats), never later than the regular interval. Right after signing in the
+/// network is often not up yet: waiting the full interval then left updates unseen for hours.
+const RETRY_AFTER: [Duration; 4] = [Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60), Duration::from_secs(60 * 60)];
 /// When Typora starts, the plugin system is looked up again if the last look is older than this.
 const CHECK_ON_TYPORA_START_AFTER: Duration = Duration::from_secs(60 * 60);
 /// Lines kept in the activity log.
@@ -121,6 +125,10 @@ pub struct Live {
     pub failure: Option<String>,
     /// When the plugin system's releases were last looked at.
     pub checked_core: Option<SystemTime>,
+    /// When the plugin system's releases are looked at again after a failed look.
+    pub core_retry: Option<SystemTime>,
+    /// When this app's releases are looked at again after a failed look.
+    pub app_retry: Option<SystemTime>,
 }
 
 /// The one object that holds the app's state.
@@ -146,6 +154,9 @@ pub struct Controller {
     folder_applied: Option<Option<String>>,
     next_core_check: Instant,
     next_app_check: Instant,
+    /// Failed looks for updates in a row (see [`RETRY_AFTER`]).
+    core_failures: u32,
+    app_failures: u32,
     /// An automatic repair was tried since the loader went missing; it is tried once.
     auto_repair_tried: bool,
     /// An automatic app update was started in this run.
@@ -185,6 +196,8 @@ impl Controller {
             folder_applied: None,
             next_core_check: Instant::now() + FIRST_CHECK,
             next_app_check: Instant::now() + FIRST_CHECK * 2,
+            core_failures: 0,
+            app_failures: 0,
             auto_repair_tried: false,
             auto_app_tried: false,
             install_core_wanted: false,
@@ -470,6 +483,10 @@ impl Controller {
                 self.backend.refresh();
             }
             Outcome::AppChecked(result) => {
+                if result.is_ok() {
+                    self.app_failures = 0;
+                    self.live.app_retry = None;
+                }
                 self.live.app = match result {
                     Ok(release) if release.version > own_version() => {
                         self.log(Level::Info, trf("Plugin Keeper {version} is available.", &[("version", &release.version)]));
@@ -477,7 +494,18 @@ impl Controller {
                     }
                     Ok(release) => Update::UpToDate(release, SystemTime::now()),
                     Err(error) => {
-                        self.log(Level::Warning, trf("Could not look for a new Plugin Keeper: {error}", &[("error", &error)]));
+                        self.app_failures = self.app_failures.saturating_add(1);
+                        let wait = self.retry_delay(self.app_failures);
+                        self.next_app_check = Instant::now() + wait;
+                        self.live.app_retry = (self.session.document().app_updates != UpdateMode::Off).then(|| SystemTime::now() + wait);
+                        let minutes = wait.as_secs().div_ceil(60);
+                        self.log(
+                            Level::Warning,
+                            trf(
+                                "Could not look for a new Plugin Keeper: {error} Trying again in {minutes} min.",
+                                &[("error", &error), ("minutes", &minutes)],
+                            ),
+                        );
                         Update::Failed(error)
                     }
                 };
@@ -595,6 +623,8 @@ impl Controller {
         self.live.checked_core = Some(SystemTime::now());
         match result {
             Ok(release) => {
+                self.core_failures = 0;
+                self.live.core_retry = None;
                 let installed = self.live.status.as_ref().and_then(|status| status.installed.as_ref()).map(|installed| installed.loader.core_version);
                 self.live.core = match installed {
                     Some(version) if version >= release.version => Update::UpToDate(release, SystemTime::now()),
@@ -609,7 +639,18 @@ impl Controller {
                 }
             }
             Err(error) => {
-                self.log(Level::Warning, trf("Could not look for a new plugin system: {error}", &[("error", &error)]));
+                self.core_failures = self.core_failures.saturating_add(1);
+                let wait = self.retry_delay(self.core_failures);
+                self.next_core_check = Instant::now() + wait;
+                self.live.core_retry = (self.session.document().core_updates != UpdateMode::Off).then(|| SystemTime::now() + wait);
+                let minutes = wait.as_secs().div_ceil(60);
+                self.log(
+                    Level::Warning,
+                    trf(
+                        "Could not look for a new plugin system: {error} Trying again in {minutes} min.",
+                        &[("error", &error), ("minutes", &minutes)],
+                    ),
+                );
                 if std::mem::take(&mut self.install_core_wanted) {
                     self.fail(trf("The plugin system could not be downloaded: {error}", &[("error", &error)]));
                 }
@@ -703,30 +744,44 @@ impl Controller {
 
     // --- Upkeep ----------------------------------------------------------------------------
 
-    /// Checks on schedule and moves things on as far as the settings allow.
+    /// How long to wait before the next look for updates after `failures` failed ones in a row.
+    fn retry_delay(&self, failures: u32) -> Duration {
+        let index = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX).min(RETRY_AFTER.len() - 1);
+        RETRY_AFTER.get(index).copied().unwrap_or(FIRST_CHECK).min(self.check_interval())
+    }
+
+    /// The regular time between two looks for updates, from the settings.
+    fn check_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.session.document().check_hours) * 60 * 60)
+    }
+
+    /// Checks on schedule and moves things on as far as the settings allow. Runs once per
+    /// frame: it reads what it needs and copies nothing big.
     fn upkeep(&mut self) {
-        let document = self.session.document().clone();
-        let hours = Duration::from_secs(u64::from(document.check_hours) * 60 * 60);
+        let document = self.session.document();
+        let (core_updates, repair, app_updates) = (document.core_updates, document.repair, document.app_updates);
+        let interval = self.check_interval();
         let now = Instant::now();
-        if document.core_updates != UpdateMode::Off && now >= self.next_core_check {
-            self.next_core_check = now + hours;
+        if core_updates != UpdateMode::Off && now >= self.next_core_check {
+            self.next_core_check = now + interval;
             if self.backend.check_core() {
                 self.live.core = Update::Checking;
             }
         }
-        if document.app_updates != UpdateMode::Off && now >= self.next_app_check {
-            self.next_app_check = now + hours;
+        if app_updates != UpdateMode::Off && now >= self.next_app_check {
+            self.next_app_check = now + interval;
             if self.backend.check_app() {
                 self.live.app = Update::Checking;
             }
         }
-        let Some(status) = self.live.status.clone() else { return };
+        let Some(status) = self.live.status.as_ref() else { return };
+        let (installed, loader_missing) = (status.is_installed(), status.hook == HookStatus::Missing);
         if self.live.work.is_some() || self.backend.busy() {
             return;
         }
         // A new plugin system: installed at once. Typora keeps running the version it loaded.
-        if document.core_updates == UpdateMode::Install
-            && status.is_installed()
+        if core_updates == UpdateMode::Install
+            && installed
             && let Some(release) = self.live.core.available()
         {
             self.log(Level::Info, trf("Updating the plugin system to {version}.", &[("version", &release.version)]));
@@ -734,7 +789,7 @@ impl Controller {
             return;
         }
         // The loader went missing (a Typora update): put back once, without a prompt.
-        if status.is_installed() && status.hook == HookStatus::Missing && document.repair == RepairMode::Auto && !self.auto_repair_tried {
+        if installed && loader_missing && repair == RepairMode::Auto && !self.auto_repair_tried {
             self.auto_repair_tried = true;
             match (self.route(), self.target()) {
                 (Some(Route::Prompt), _) => {
@@ -759,7 +814,7 @@ impl Controller {
             return;
         }
         // A new Plugin Keeper: installed while the window is hidden, so nobody loses the window.
-        if document.app_updates == UpdateMode::Install
+        if app_updates == UpdateMode::Install
             && self.updates_itself()
             && !self.window_visible
             && !self.auto_app_tried

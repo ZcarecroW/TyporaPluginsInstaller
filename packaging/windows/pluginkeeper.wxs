@@ -2,7 +2,8 @@
 <!--
   Plugin Keeper for Typora's installer (WiX Toolset v5).
 
-    wix build pluginkeeper.wxs -arch x64 -d Version=0.1.0 -d Stage=<folder with the staged files> -o pluginkeeper.msi
+    Built by package.ps1, which passes:
+      -ext WixToolset.UI.wixext  -d Version=x.y.z  -d Stage=<staged files>  -d LicenseRtf=<License.rtf>
 
   Per machine, into Program Files\Plugin Keeper for Typora. The app itself runs with the user's
   own rights; the scheduled tasks it registers for silent repairs run this executable elevated,
@@ -13,6 +14,14 @@
   entry, its notification registration and the folders it made in the installation folder
   (downloaded updates, backups of window.html, logs); an upgrade only closes the app. The
   community plugin system stays in Typora: remove it in the app first if it should go too.
+
+  Public properties (msiexec /i ... NAME=value):
+    DESKTOPSHORTCUT  1 puts a shortcut on the desktop, 0 does not. Unset, the first page offers
+                     it ticked on a first installation, and as chosen before on an upgrade (an
+                     upgrade from a version that did not offer it starts unticked, so the silent
+                     self-update never adds one).
+
+  NEVER change the UpgradeCode: a new MSI finds and replaces the installed one through it.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Plugin Keeper for Typora" Manufacturer="Plugin Keeper for Typora contributors" Version="$(var.Version)"
@@ -23,18 +32,107 @@
     <Icon Id="AppIcon" SourceFile="$(var.Stage)\pluginkeeper.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZcarecroW/TyporaPluginsInstaller" />
-    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- The desktop shortcut is offered on the first page and remembered for upgrades. After
+         AppSearch the old product is still installed: InstallDir says it was, DesktopShortcut
+         says it had the shortcut. Ticked by default only on a first installation:
+         WIX_UPGRADE_DETECTED (set by FindRelatedProducts, before AppSearch) marks an upgrade
+         from 0.1, which wrote no markers. -->
+    <Property Id="PREVIOUSINSTALLDIR">
+      <RegistrySearch Id="FindPreviousInstall" Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="PREVIOUSDESKTOPSHORTCUT">
+      <RegistrySearch Id="FindPreviousDesktopShortcut" Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+                 Condition="NOT DESKTOPSHORTCUT AND ((NOT PREVIOUSINSTALLDIR AND NOT WIX_UPGRADE_DETECTED) OR PREVIOUSDESKTOPSHORTCUT)" />
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
+
+    <!-- WixUI_Minimal of WiX v5 with its licence page replaced by WelcomeShortcutDlg below: the
+         same page plus the desktop shortcut checkbox. -->
+    <UI Id="PluginKeeperUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <!-- No Change button in Installed apps. -->
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <!-- WelcomeEulaDlg of WiX v5 with a shorter licence box and the shortcut checkbox under the
+           licence checkbox. PrintEula prints the control named LicenseText: keep that name. -->
+      <Dialog Id="WelcomeShortcutDlg" Width="370" Height="270" Title="!(loc.WelcomeEulaDlg_Title)">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.WelcomeEulaDlgBitmap)" />
+        <Control Id="Title" Type="Text" X="130" Y="6" Width="225" Height="30" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeEulaDlgTitle)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="LicenseText" Type="ScrollableText" X="130" Y="36" Width="226" Height="148" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(var.LicenseRtf)" />
+        </Control>
+        <Control Id="LicenseAcceptedCheckBox" Type="CheckBox" X="130" Y="190" Width="226" Height="17" CheckBoxValue="1" Property="LicenseAccepted" Text="!(loc.WelcomeEulaDlgLicenseAcceptedCheckBox)" />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="130" Y="209" Width="226" Height="17" CheckBoxValue="1" Property="DESKTOPSHORTCUT" Text="Create a &amp;desktop shortcut" />
+        <Control Id="Print" Type="PushButton" X="88" Y="243" Width="56" Height="17" Text="!(loc.WixUIPrint)">
+          <Publish Event="DoAction" Value="WixUIPrintEula_X64" />
+        </Control>
+        <Control Id="Back" Type="PushButton" X="156" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="Install" Type="PushButton" ElevationShield="yes" X="212" Y="243" Width="80" Height="17" Default="yes" Text="!(loc.WelcomeEulaDlgInstall)" DisableCondition="LicenseAccepted &lt;&gt; &quot;1&quot;" EnableCondition="LicenseAccepted = &quot;1&quot;">
+          <Publish Event="SpawnWaitDialog" Value="WaitForCostingDlg" Condition="!(wix.WixUICostingPopupOptOut) OR CostingComplete = 1" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="SpawnDialog" Value="OutOfRbDiskDlg" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND (PROMPTROLLBACKCOST=&quot;P&quot; OR NOT PROMPTROLLBACKCOST)" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="EnableRollback" Value="False" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="(OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 1) OR (OutOfDiskSpace = 1 AND PROMPTROLLBACKCOST=&quot;F&quot;)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="WelcomeShortcutDlg" Before="ProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="override WelcomeDlg" Before="WelcomeShortcutDlg" Condition="Installed AND PATCH" />
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Plugin Keeper for Typora" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
 
     <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
       <Component Id="App">
         <File Id="AppExe" Source="$(var.Stage)\pluginkeeper.exe" KeyPath="yes">
           <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Advertise="yes" Icon="AppIcon" WorkingDirectory="INSTALLFOLDER" />
         </File>
+        <!-- Read by the next installer (PREVIOUSINSTALLDIR). -->
+        <RegistryValue Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+      </Component>
+      <!-- The optional desktop shortcut, on the desktop of every user (a per-machine
+           installation). Its target is a path, not [#AppExe], because the exe belongs to another
+           component (ICE69); it takes the exe's icon. Its KeyPath is the value the next
+           installation reads (PREVIOUSDESKTOPSHORTCUT). -->
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="7C1F0D2A-5B4E-4A86-9E31-2D8B6F4C0A57" Condition="DESKTOPSHORTCUT = 1">
+        <Shortcut Id="DesktopAppShortcut" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Target="[INSTALLFOLDER]pluginkeeper.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Id="Cli">
         <File Id="CliExe" Source="$(var.Stage)\pluginkeeper-cli.exe" KeyPath="yes" />
