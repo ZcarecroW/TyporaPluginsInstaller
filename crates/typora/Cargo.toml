@@ -1,0 +1,20 @@
+[package]
+name = "pluginkeeper-typora"
+description = "What Plugin Keeper does to Typora: find it, install and update the community plugin system, write its loader, back up window.html, restart Typora."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pluginkeeper-core.workspace = true
+pluginkeeper-winsys.workspace = true
+chrono.workspace = true
+log.workspace = true
+zip.workspace = true
+# The `%APPDATA%\Typora\plugins` junction, as the plugin system's own installer makes it.
+junction = "1"

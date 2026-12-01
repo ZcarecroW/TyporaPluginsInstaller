@@ -1,0 +1,34 @@
+[package]
+name = "pluginkeeper"
+description = "Plugin Keeper for Typora, the desktop app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+pluginkeeper-core.workspace = true
+pluginkeeper-engine.workspace = true
+pluginkeeper-typora.workspace = true
+pluginkeeper-ui-egui.workspace = true
+pluginkeeper-winsys.workspace = true
+chrono.workspace = true
+egui.workspace = true
+eframe.workspace = true
+log.workspace = true
+# Native folder picker (Typora's folder). It blocks the event loop while open; the app's work
+# goes on in its own threads.
+rfd = "0.17"
+# The icon in the notification area and its menu.
+tray-icon = "0.27"
+# The window's native handle, to show the window again from the notification area.
+raw-window-handle = "0.6"
+
+[build-dependencies]
+# The exe's icon, version info and manifest.
+winresource = "0.1"

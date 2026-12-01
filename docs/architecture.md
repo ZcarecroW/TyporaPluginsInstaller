@@ -1,0 +1,81 @@
+# Architecture
+
+Plugin Keeper has three jobs: put the community plugin system where Typora loads it, keep it current, and notice when a Typora update has taken it out again. Each concern lives in its own layer.
+
+## Layers
+
+| Layer | Crate | Holds | May use |
+|---|---|---|---|
+| L0 | `core` | The settings and their file format; the pure logic: the loader tag in `window.html` (`hook`), versions and GitHub releases (`release`), the plugin system's JSON files (`plugins`), the changelog's Markdown (`markdown`) | serde |
+| L1 | `engine` | `Session` (settings, snapshot undo) and the command catalog | L0 |
+| L1 | `winsys` | Windows: registry, processes, scheduled tasks, the UAC prompt, toast notifications, HTTPS through WinHTTP, fonts, the app's window and process, this app's self-update | L0, Windows APIs |
+| L2 | `typora` | Everything done to Typora: finding it, `window.html` and its backups, the plugin folder and its junction, unpacking a release, the elevated steps, restarting Typora, one `Status` of it all | L0, L1 |
+| L3 | `ui-egui` | The window, and `Controller` + `Backend`, the app without a window | L0–L2, egui |
+| top | `pluginkeeper`, `pluginkeeper-cli`, `xtask` | Binaries | anything |
+
+`cargo xtask layers` enforces that a crate depends only on strictly lower layers and that nothing below `ui-egui` uses egui, eframe, winit or rfd. `unsafe` is allowed only in `winsys`.
+
+## What "installed" means
+
+```text
+ Typora.exe ── loads ──► C:\Program Files\Typora\resources\window.html
+                            …<script src="typora://app/userData/plugins/loader.js" type="module"></script></body></html>
+                                                     │
+                     typora://app/userData = %APPDATA%\Typora
+                                                     ▼
+ %APPDATA%\Typora\plugins  ══ junction ══►  %USERPROFILE%\.typora\community-plugins
+                                              loader.js     reads loader.json {"coreVersion":"2.10.96"}
+                                              2.10.96\core.js, locales\…
+                                              plugins\<id>\manifest.json   (the user's plugins)
+                                              settings\plugins.json        (which are switched on)
+```
+
+Three things can break, and the overview shows one row for each: the files (`Installed`), the junction (`LinkState`), and the tag in `window.html` (`HookStatus`). A Typora update replaces `window.html` and so removes the tag; nothing else.
+
+## Updates of the plugin system
+
+`typora::net::latest` asks GitHub for the newest release; `files::install_archive` unpacks only `loader.js` and the `<version>\` folder into a staging folder, moves them into place, and writes `loader.json` last (keeping its other settings, like `debug`). Typora running at the time keeps the version it loaded; the previous version folder is kept for it, older ones go. The plugin system's own in-app updater writes the same files, so the two never disagree about what is installed: `loader.json` is the truth.
+
+## The watcher and the decisions
+
+```text
+ watcher thread (every 2 s)          worker thread                  Controller (no egui)
+ ─────────────────────────           ─────────────                  ────────────────────
+ pulse: Typora's processes,          downloads, install,            what was found (Live),
+ mtimes of window.html,              repair (direct / task /        the settings (Session),
+ loader.json, plugins\               UAC), restart Typora,          the decisions (upkeep):
+ moved? ─► full probe ─► Status ───► toasts, update checks ───────► install? repair? notify?
+                                                                    show the window?
+```
+
+`Controller::upkeep` decides, in this order: scheduled checks (every *n* hours, and when Typora starts if the last look is older than an hour); installing a new plugin system (setting *Install*); putting the loader back once when it went missing (setting *Auto*, only by a route that needs no prompt; otherwise a notification offers *Repair*); installing a new Plugin Keeper while the window is hidden. A change made while Typora runs sets `restart_reason` and, with the window hidden, sends a notification with a *Restart Typora* button.
+
+A hidden window draws no frames: the desktop binary's upkeep thread calls `Controller::tick` every two seconds while the window is hidden, and shows it when the controller asks (`take_show_request`).
+
+## Rights
+
+The app runs as the user (`asInvoker`). `typora::elevated::route` picks how `window.html` is changed:
+
+1. **Direct**: the user may write it (Typora installed for the user only, or the app was started elevated).
+2. **Task**: the scheduled task "Plugin Keeper for Typora - Repair Typora", registered once by `--elevated-setup`, runs `pluginkeeper.exe --elevated-repair` with the highest rights the account has. Only for the MSI-installed copy under Program Files.
+3. **Prompt**: `ShellExecuteEx(runas)` of the same fixed command; the user confirms the UAC prompt.
+
+An elevated step takes no input from the user's side except its fixed argument (and a backup's file name, which it checks): it finds Typora itself through the installer's machine-wide registration under Program Files, and writes only `window.html` there and backups in the installation folder.
+
+## Self-update
+
+`winsys::update::check` reads this repository's newest release. To install, the app starts the "Update" task; the elevated `--elevated-update` downloads the MSI into `Program Files\Plugin Keeper for Typora\updates` (administrators only), checks it against `SHA256SUMS.txt`, copies itself there as the update helper and exits. The helper (`--apply-update`) asks the app to quit, waits, runs `msiexec /qn`, records the outcome, and starts the new version through the "Start" task, with the user's ordinary rights. The new version reports how it went.
+
+## The window
+
+ArtCraft suite look (tokens in `theme.rs`), app-drawn title bar with the menu, toolbar with the one primary action for the current state, a banner for what needs the user, the overview rows, a dock (plugins, changelog, backups, log) and a status bar. Text in Segoe UI and Consolas from the Windows font folder; Nucleo icons in a 24 and a 16 px grid, snapped to whole pixels at every display scaling (`icons.rs`).
+
+## What is not automated
+
+These need administrator rights, a real Typora, or a person, and are checked by hand before a release:
+
+- the MSI installs, starts the app, upgrades over the running app and uninstalls leaving the plugin system in Typora working;
+- *Install plugin system* on a Typora under Program Files (one UAC prompt), and Typora then shows the plugin system's ribbon;
+- *Set up silent repairs* registers the three tasks; restoring the original `window.html` (as a Typora update would) is repaired within seconds without a prompt;
+- a notification's *Restart Typora* button restarts Typora; Typora asks about unsaved documents;
+- a self-update from the previous release.

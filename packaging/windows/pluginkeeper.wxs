@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Plugin Keeper for Typora's installer (WiX Toolset v5).
+
+    wix build pluginkeeper.wxs -arch x64 -d Version=0.1.0 -d Stage=<folder with the staged files> -o pluginkeeper.msi
+
+  Per machine, into Program Files\Plugin Keeper for Typora. The app itself runs with the user's
+  own rights; the scheduled tasks it registers for silent repairs run this executable elevated,
+  which is only safe while nobody but an administrator can replace it.
+
+  An interactive installation starts the app when it is done (from the installer's own,
+  non-elevated process). Uninstalling closes the app, removes its scheduled tasks, its autostart
+  entry, its notification registration and the folders it made in the installation folder
+  (downloaded updates, backups of window.html, logs); an upgrade only closes the app. The
+  community plugin system stays in Typora: remove it in the app first if it should go too.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Plugin Keeper for Typora" Manufacturer="Plugin Keeper for Typora contributors" Version="$(var.Version)"
+           UpgradeCode="3E0B6C55-1F4D-4B8E-9A7C-6D2F4A8B91C3" Scope="perMachine" Compressed="yes" InstallerVersion="500">
+    <SummaryInformation Description="Installs Typora's community plugin system and keeps it working. Independent; not affiliated with Typora." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Plugin Keeper for Typora is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(var.Stage)\pluginkeeper.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZcarecroW/TyporaPluginsInstaller" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Plugin Keeper for Typora" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+      <Component Id="App">
+        <File Id="AppExe" Source="$(var.Stage)\pluginkeeper.exe" KeyPath="yes">
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Advertise="yes" Icon="AppIcon" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Component Id="Cli">
+        <File Id="CliExe" Source="$(var.Stage)\pluginkeeper-cli.exe" KeyPath="yes" />
+      </Component>
+      <!-- One component per file: a file directly in a group gets a component of its own. -->
+      <File Id="Readme" Source="$(var.Stage)\README.md" />
+      <File Id="License" Source="$(var.Stage)\LICENSE" />
+      <File Id="Attribution" Source="$(var.Stage)\ATTRIBUTION.md" />
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="Plugin Keeper for Typora" Level="1">
+      <ComponentGroupRef Id="Programs" />
+    </Feature>
+
+    <!--
+      Before the files go: ask the running app to close and wait until it is gone. On a real
+      uninstall, also remove what the app set up outside its files. None of these may fail the
+      removal: a task that is not there, or an app that is not running, is fine.
+    -->
+    <CustomAction Id="CloseApp" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]pluginkeeper.exe&quot; --quit" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveRepairTask" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN &quot;Plugin Keeper for Typora - Repair Typora&quot; /F" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveUpdateTask" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN &quot;Plugin Keeper for Typora - Update&quot; /F" Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveStartTask" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN &quot;Plugin Keeper for Typora - Start&quot; /F" Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- The current user's autostart entry and notification registration, removed as that user. -->
+    <CustomAction Id="RemoveAutostart" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v &quot;Plugin Keeper for Typora&quot; /f" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="RemoveNotifications" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Classes\AppUserModelId\dev.zcarecrow.pluginkeeper&quot; /f" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <!-- Folders the app made beside its files: downloaded updates (on an upgrade they hold the
+         very installer that runs, so they only go on uninstall), backups and logs. -->
+    <CustomAction Id="RemoveMadeFolders" Directory="INSTALLFOLDER" ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c rmdir /s /q &quot;[INSTALLFOLDER]updates&quot; &amp; rmdir /s /q &quot;[INSTALLFOLDER]backups&quot; &amp; rmdir /s /q &quot;[INSTALLFOLDER]logs&quot;" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseApp" After="InstallInitialize" Condition="Installed" />
+      <Custom Action="RemoveRepairTask" After="CloseApp" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveUpdateTask" After="RemoveRepairTask" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveStartTask" After="RemoveUpdateTask" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveAutostart" After="RemoveStartTask" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveNotifications" After="RemoveAutostart" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveMadeFolders" After="RemoveNotifications" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- An interactive installation starts the app at the end, from the installer's own process
+         (the user's rights, not elevated). A silent one (the app's own updater) does not: the
+         updater starts the app itself. -->
+    <CustomAction Id="LaunchApp" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]pluginkeeper.exe&quot;" Execute="immediate" Return="asyncNoWait" />
+    <InstallUISequence>
+      <Custom Action="LaunchApp" After="ExecuteAction" Condition="NOT REMOVE" />
+    </InstallUISequence>
+  </Package>
+</Wix>
