@@ -167,6 +167,11 @@ fn main() -> ExitCode {
             let settings = pluginkeeper_engine::settings_file(std::env::var_os("APPDATA").map(PathBuf::from));
             let mut opened = Controller::open(settings, backend);
             if let Some((text, failed)) = update_notice {
+                // Started in the background (after an update the helper starts it that way): the
+                // window's own notice would go unseen, so Windows says it.
+                if background {
+                    opened.backend.notify(APP_NAME, &text, &[("open", "Open")], "app-update");
+                }
                 opened.live.notices.push((text.clone(), failed));
                 opened.log(if failed { pluginkeeper_ui_egui::controller::Level::Error } else { pluginkeeper_ui_egui::controller::Level::Info }, text);
             }

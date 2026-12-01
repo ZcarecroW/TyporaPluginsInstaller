@@ -16,6 +16,8 @@ use crate::widgets::{self, Tone, Variant};
 const LIST_INDENT: f32 = 14.0;
 /// Radius of a list bullet.
 const BULLET_RADIUS: f32 = 2.0;
+/// Line height of the changelog's text, as a multiple of its size.
+const LINE_HEIGHT: f32 = 1.45;
 
 const TABS: [(DockTab, &str); 4] =
     [(DockTab::Plugins, "Plugins"), (DockTab::Changelog, "Changelog"), (DockTab::Backups, "Backups"), (DockTab::Log, "Log")];
@@ -167,21 +169,23 @@ fn changelog(app: &App, c: &Controller, ui: &mut Ui, t: &Tokens) {
 
 /// A block's runs, wrapped. Links open in the browser.
 fn inline(app: &App, ui: &mut Ui, spans: &[Span], t: &Tokens) {
+    // One line height for every run, so a run in another face (code) sits on the same line.
+    let line = Some(t.font.label * LINE_HEIGHT);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for span in spans {
             match span {
                 Span::Text(text) => {
-                    ui.label(RichText::new(text).size(t.font.label));
+                    ui.label(RichText::new(text).size(t.font.label).line_height(line));
                 }
                 Span::Strong(text) => {
-                    ui.label(RichText::new(text).size(t.font.label).family(theme::semibold()));
+                    ui.label(RichText::new(text).size(t.font.label).line_height(line).family(theme::semibold()));
                 }
                 Span::Code(text) => {
-                    ui.label(RichText::new(text).size(t.font.mono).family(egui::FontFamily::Monospace).color(t.text.muted));
+                    ui.label(RichText::new(text).size(t.font.mono).line_height(line).family(egui::FontFamily::Monospace).color(t.text.muted));
                 }
                 Span::Link(text, address) => {
-                    if ui.link(RichText::new(text).size(t.font.label)).on_hover_text(address).clicked()
+                    if ui.link(RichText::new(text).size(t.font.label).line_height(line)).on_hover_text(address).clicked()
                         && let Some(open) = &app.services.open
                     {
                         open(address);
