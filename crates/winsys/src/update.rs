@@ -68,6 +68,14 @@ pub fn installed_folder() -> Option<PathBuf> {
     folder.as_os_str().eq_ignore_ascii_case(expected.as_os_str()).then_some(folder)
 }
 
+/// The installation folder, when this is the update helper in the installation's `updates`
+/// folder (it runs from a copy there while the installer replaces the program).
+pub fn helper_installation() -> Option<PathBuf> {
+    let folder = std::env::current_exe().ok()?.parent()?.parent()?.to_owned();
+    let expected = program_files()?.join(APP_FOLDER);
+    folder.as_os_str().eq_ignore_ascii_case(expected.as_os_str()).then_some(folder)
+}
+
 /// Writes through to a file and hashes what passes.
 struct Hashing<W> {
     inner: W,

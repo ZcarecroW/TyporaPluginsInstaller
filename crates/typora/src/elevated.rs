@@ -15,7 +15,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pluginkeeper_winsys::tasks::{self, RunLevel, TaskSpec};
-use pluginkeeper_winsys::update::installed_folder;
+use pluginkeeper_winsys::update::{helper_installation, installed_folder};
 
 use crate::files::{self, Paths};
 use crate::{backups, backups_folder, local_folder, locate, window_html};
@@ -105,7 +105,8 @@ pub fn unregister_tasks() -> Vec<String> {
 /// The log of the elevated steps: in the installation folder for an installed copy (only
 /// administrators write there), else in `%LOCALAPPDATA%`.
 pub fn log_file() -> Option<PathBuf> {
-    installed_folder().map(|folder| folder.join("logs")).or_else(local_folder).map(|folder| folder.join("elevated.log"))
+    // The update helper runs from the installation's `updates` folder and logs beside the others.
+    installed_folder().or_else(helper_installation).map(|folder| folder.join("logs")).or_else(local_folder).map(|folder| folder.join("elevated.log"))
 }
 
 /// Adds a line to the elevated steps' log.

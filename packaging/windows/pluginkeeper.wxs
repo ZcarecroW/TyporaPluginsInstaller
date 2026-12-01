@@ -29,8 +29,9 @@
     <SummaryInformation Description="Installs Typora's community plugin system and keeps it working. Independent; not affiliated with Typora." />
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Plugin Keeper for Typora is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="AppIcon" SourceFile="$(var.Stage)\pluginkeeper.ico" />
-    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <!-- The id ends in .ico: Windows shows an advertised shortcut's icon by that extension (ICE50). -->
+    <Icon Id="AppIcon.ico" SourceFile="$(var.Stage)\pluginkeeper.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZcarecroW/TyporaPluginsInstaller" />
 
     <!-- The desktop shortcut is offered on the first page and remembered for upgrades. After
@@ -42,7 +43,7 @@
       <RegistrySearch Id="FindPreviousInstall" Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="InstallDir" Type="raw" Bitness="always64" />
     </Property>
     <Property Id="PREVIOUSDESKTOPSHORTCUT">
-      <RegistrySearch Id="FindPreviousDesktopShortcut" Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="raw" Bitness="always64" />
+      <RegistrySearch Id="FindPreviousDesktopShortcut" Root="HKCU" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="raw" />
     </Property>
     <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
                  Condition="NOT DESKTOPSHORTCUT AND ((NOT PREVIOUSINSTALLDIR AND NOT WIX_UPGRADE_DETECTED) OR PREVIOUSDESKTOPSHORTCUT)" />
@@ -121,7 +122,7 @@
     <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
       <Component Id="App">
         <File Id="AppExe" Source="$(var.Stage)\pluginkeeper.exe" KeyPath="yes">
-          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Advertise="yes" Icon="AppIcon" WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Advertise="yes" Icon="AppIcon.ico" WorkingDirectory="INSTALLFOLDER" />
         </File>
         <!-- Read by the next installer (PREVIOUSINSTALLDIR). -->
         <RegistryValue Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
@@ -129,10 +130,12 @@
       <!-- The optional desktop shortcut, on the desktop of every user (a per-machine
            installation). Its target is a path, not [#AppExe], because the exe belongs to another
            component (ICE69); it takes the exe's icon. Its KeyPath is the value the next
-           installation reads (PREVIOUSDESKTOPSHORTCUT). -->
+           installation reads (PREVIOUSDESKTOPSHORTCUT), under HKCU: Windows Installer counts the
+           desktop folder as the user's (ICE38, ICE43, ICE57). The installing user is the one
+           whose choice it was; the self-update runs as that user too. -->
       <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="7C1F0D2A-5B4E-4A86-9E31-2D8B6F4C0A57" Condition="DESKTOPSHORTCUT = 1">
         <Shortcut Id="DesktopAppShortcut" Name="Plugin Keeper for Typora" Description="Install and keep Typora's community plugin system" Target="[INSTALLFOLDER]pluginkeeper.exe" WorkingDirectory="INSTALLFOLDER" />
-        <RegistryValue Root="HKLM" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Plugin Keeper for Typora\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Id="Cli">
         <File Id="CliExe" Source="$(var.Stage)\pluginkeeper-cli.exe" KeyPath="yes" />

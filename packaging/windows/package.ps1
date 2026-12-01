@@ -100,6 +100,10 @@ if ($wix) {
         & $wix.Source build (Join-Path $root 'packaging\windows\pluginkeeper.wxs') -arch x64 -ext WixToolset.UI.wixext `
             -d "Version=$version" -d "Stage=$stage" -d "LicenseRtf=$rtf" -pdbtype none -intermediatefolder (Join-Path $work 'obj') -o $msi
         if ($LASTEXITCODE -ne 0) { throw 'The installer build failed.' }
+        # Windows Installer's own checks (ICE). ICE61 warns about AllowSameVersionUpgrades,
+        # which is intended; any error fails the build.
+        & $wix.Source msi validate $msi
+        if ($LASTEXITCODE -ne 0) { throw 'The installer failed its ICE validation.' }
     } finally { Pop-Location }
     $artifacts += $msi
 } else {
