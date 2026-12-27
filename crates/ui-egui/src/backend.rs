@@ -16,6 +16,7 @@ use pluginkeeper_core::release::{Release, Version};
 use pluginkeeper_typora::elevated::{self, Route, TaskState};
 use pluginkeeper_typora::restart::Restarted;
 use pluginkeeper_typora::status::{self, Pulse, Status};
+use pluginkeeper_typora::window_html::HookStatus;
 use pluginkeeper_typora::{files, net, restart, window_html};
 use pluginkeeper_winsys::{autostart, elevate, tasks, toast, update};
 
@@ -349,11 +350,21 @@ fn own_exe() -> Result<PathBuf, String> {
 
 /// Runs an elevated step through the UAC prompt and reads its exit code.
 fn prompt(args: &str) -> Result<Done, String> {
-    match elevate::run(&own_exe()?, args, PROMPT_WAIT) {
-        Ok(elevated::EXIT_DONE) => Ok(done("Done.", true)),
-        Ok(elevated::EXIT_NOTHING_TO_DO) => Ok(done("Nothing needed to change.", false)),
-        Ok(code) => Err(format!("The step with administrator rights failed (code {code}). Its log: {}", log_hint())),
-        Err(error) => Err(error.to_string()),
+    let code = elevate::run(&own_exe()?, args, PROMPT_WAIT).map_err(|error| error.to_string())?;
+    step_result(code)
+}
+
+/// What an elevated step's exit code means. Only a changed `window.html` counts as a change:
+/// that is what Typora must restart for.
+fn step_result(code: u32) -> Result<Done, String> {
+    match code {
+        elevated::EXIT_DONE => Ok(done("Done.", true)),
+        elevated::EXIT_NOTHING_TO_DO => Ok(done("Nothing needed to change.", false)),
+        elevated::EXIT_ONLY_TASKS => Ok(done("Silent repairs and updates are set up.", false)),
+        elevated::EXIT_OTHER_ACCOUNT => {
+            Ok(done("Done. Silent repairs were not set up: they need an account that is an administrator itself. Repairs will ask each time.", true))
+        }
+        code => Err(format!("The step with administrator rights failed (code {code}). Its log: {}", log_hint())),
     }
 }
 
@@ -374,7 +385,9 @@ fn repair(route: Route, target: &Target) -> Result<Done, String> {
             })
         }
         Route::Task => {
-            if window_html::status(Some(&target.window_html)).loads() {
+            // Exactly once: a loader that is there twice loads too, and is repaired as well.
+            let right = || window_html::status(Some(&target.window_html)) == HookStatus::Present;
+            if right() {
                 return Ok(done("window.html already loads the plugin system.", false));
             }
             tasks::run(elevated::TASK_REPAIR)?;
@@ -382,7 +395,7 @@ fn repair(route: Route, target: &Target) -> Result<Done, String> {
             let started = Instant::now();
             while started.elapsed() < TASK_WAIT {
                 std::thread::sleep(Duration::from_millis(500));
-                if window_html::status(Some(&target.window_html)).loads() {
+                if right() {
                     return Ok(done("The loader was put back without a prompt.", true));
                 }
             }
@@ -437,5 +450,20 @@ fn set_autostart(on: bool) -> Result<bool, String> {
 pub fn register_notifications(icon_png: Option<&std::path::Path>) {
     if let Err(error) = toast::register(APP_ID, APP_NAME, icon_png) {
         log::warn!("pluginkeeper: notifications are not registered: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_step_that_changed_typora_counts_as_a_change() {
+        let changed = |code| step_result(code).map(|done| done.changed);
+        assert_eq!(changed(elevated::EXIT_DONE), Ok(true));
+        assert_eq!(changed(elevated::EXIT_NOTHING_TO_DO), Ok(false));
+        assert_eq!(changed(elevated::EXIT_ONLY_TASKS), Ok(false), "registering the tasks needs no restart of Typora");
+        assert!(changed(elevated::EXIT_FAILED).is_err());
+        assert!(changed(0xC000_0005).is_err(), "a step that crashed");
     }
 }

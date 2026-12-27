@@ -17,6 +17,9 @@ use crate::i18n::{tr, trf};
 use crate::theme::{self, Appearance, Tokens};
 use crate::widgets::{self, Variant};
 
+/// What Remove and Restore do to the repair setting when it is [`RepairMode::Auto`].
+const ENDS_AUTOMATIC_REPAIRS: &str =
+    "Automatic repairs end with this: \"After a Typora update\" in the settings changes to \"Tell me, and repair when I click\".";
 /// Hours offered between two update checks.
 const CHECK_HOURS: [u32; 5] = [1, 3, 6, 12, 24];
 
@@ -104,6 +107,8 @@ fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
 
 pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) {
     let Some(mut dialog) = app.dialog.take() else { return };
+    // Remove and Restore switch automatic repairs off, or the next look would undo them.
+    let repairs = if c.session.document().repair == RepairMode::Auto { tr(ENDS_AUTOMATIC_REPAIRS) } else { "" };
     let keep = match &mut dialog {
         Dialog::Settings { folder } => settings(app, c, ctx, t, folder),
         Dialog::Setup => confirm(
@@ -132,12 +137,12 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                 tr(
                     "The loader comes out of Typora's window.html and the plugin folder's link is removed: Typora starts as it came. Your plugins and their settings stay on disk, so installing again brings everything back.",
                 ),
+                repairs,
                 tr("Windows may ask for administrator rights."),
             ],
             (tr("Remove"), Variant::Danger),
             || {
                 if c.session.document().repair == RepairMode::Auto {
-                    // Otherwise the next look would put it straight back.
                     c.run(commands::SET_REPAIR, json!({ "mode": "notify" }));
                 }
                 c.remove();
@@ -155,6 +160,7 @@ pub fn show(app: &mut App, c: &mut Controller, ctx: &egui::Context, t: &Tokens) 
                         "{name} replaces Typora's window.html. Typora then starts without the plugin system until it is repaired.",
                         &[("name", &name)],
                     ),
+                    repairs,
                     tr("Windows may ask for administrator rights."),
                 ],
                 (tr("Restore"), Variant::Danger),
@@ -186,7 +192,7 @@ fn confirm(
     then: impl FnOnce(),
 ) -> bool {
     let outcome = frame(ctx, t, id, title, t.size.dialog_width, |ui| {
-        for line in lines {
+        for line in lines.iter().filter(|line| !line.is_empty()) {
             text(ui, t, line);
         }
         footer(ui, t, &[(tr("Cancel"), Variant::Ghost, true), (action, variant, true)], true).map(|index| index == 1)

@@ -1,18 +1,19 @@
 //! Other programs' processes: finding a program's running processes, asking its windows to
-//! close the way the close button does, and starting it.
+//! close the way the close button does, starting it, and the version in its file.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
-use crate::util::{from_wide, os_from_wide};
+use crate::util::{from_wide, os_from_wide, wide};
 
 /// A running process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ pub fn named(file_name: &str) -> Vec<Process> {
 }
 
 /// The full path and start time of a process, where it may be asked.
-fn details(pid: u32) -> (Option<PathBuf>, Option<u64>) {
+pub(crate) fn details(pid: u32) -> (Option<PathBuf>, Option<u64>) {
     // SAFETY: no preconditions; the handle is closed by the guard.
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return (None, None) };
     let handle = Owned(handle);
@@ -80,6 +81,39 @@ pub fn of_program(exe: &Path) -> Vec<Process> {
         .into_iter()
         .filter(|process| process.exe.as_deref().is_none_or(|path| path.as_os_str().eq_ignore_ascii_case(exe.as_os_str())))
         .collect()
+}
+
+/// The version a program's file carries, as `1.14.18` (a fourth number only when it is not zero).
+/// `None` for a file without version information. It says what is really there, also for a
+/// program no installer recorded, and while an installer is still at work.
+pub fn file_version(exe: &Path) -> Option<String> {
+    /// Far more than any program carries (a few KB).
+    const MAX_BYTES: u32 = 1024 * 1024;
+    let path = wide(exe.as_os_str());
+    // SAFETY: a NUL-terminated path; the call only measures.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None) };
+    if size == 0 || size > MAX_BYTES {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: the buffer is writable for `size` bytes, which is what is passed.
+    unsafe { GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, size, data.as_mut_ptr().cast()) }.ok()?;
+    let mut fixed: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `data` holds the block the call above wrote; the out pointers are writable.
+    let found = unsafe { VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut fixed, &mut len) };
+    if !found.as_bool() || fixed.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    // SAFETY: Windows returned a pointer into `data`, which is still alive, to at least
+    // `size_of::<VS_FIXEDFILEINFO>()` bytes; an unaligned read makes no claim on its address.
+    let info = unsafe { fixed.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
+    let (major, minor, patch, build) = (high >> 16, high & 0xffff, low >> 16, low & 0xffff);
+    if (major, minor, patch, build) == (0, 0, 0, 0) {
+        return None;
+    }
+    Some(if build == 0 { format!("{major}.{minor}.{patch}") } else { format!("{major}.{minor}.{patch}.{build}") })
 }
 
 struct Search {
@@ -140,6 +174,15 @@ pub fn start(exe: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_file_tells_its_version_and_other_files_none() {
+        let explorer = file_version(&crate::util::windows_dir().join("explorer.exe")).expect("explorer.exe has a version");
+        // Windows tells programs without a manifest for it (this test) that its own files are 6.2.
+        assert!((3..=4).contains(&explorer.split('.').count()) && explorer.split('.').all(|part| part.parse::<u16>().is_ok()), "{explorer}");
+        assert_eq!(file_version(&crate::util::windows_dir().join("win.ini")), None);
+        assert_eq!(file_version(Path::new(r"C:\no\such\file.exe")), None);
+    }
 
     #[test]
     fn this_process_is_found_by_name_with_its_path() {

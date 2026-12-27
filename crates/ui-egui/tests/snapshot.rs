@@ -102,6 +102,11 @@ fn window_states() {
     }
     render(offline, window, 1.0, &dir.join("offline.png"));
 
+    // The changelog could not be fetched: a button tries again.
+    let no_changelog = app(fixture::active(), Appearance::Dark, DockTab::Changelog);
+    App::lock(&no_changelog.controller).live.changelog = Loadable::Ready(Err("No connection to the server could be made.".to_owned()));
+    render(no_changelog, window, 1.0, &dir.join("changelog-failed.png"));
+
     render(dark(), [640.0, 460.0], 1.0, &dir.join("minimum.png"));
     render(dark(), window, 1.25, &dir.join("active-125.png"));
     render(dark(), window, 1.5, &dir.join("active-150.png"));

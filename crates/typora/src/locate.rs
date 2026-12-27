@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use pluginkeeper_winsys::process::file_version;
 use pluginkeeper_winsys::registry::{self, Hive, View};
-use pluginkeeper_winsys::update::program_files;
+use pluginkeeper_winsys::update::{program_files, program_files_x86};
 
 const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 /// The uninstall key Typora's installer (Inno Setup) writes: its app id plus `_is1`.
@@ -28,7 +29,9 @@ pub enum FoundBy {
 pub struct Typora {
     pub folder: PathBuf,
     pub exe: PathBuf,
-    /// As the installer recorded it.
+    /// What `Typora.exe` says, else what the installer recorded. The file is right also in the
+    /// middle of an update, when the record still names the old version, and for a copy that no
+    /// installer recorded.
     pub version: Option<String>,
     pub window_html: Option<PathBuf>,
     pub found_by: FoundBy,
@@ -50,7 +53,7 @@ pub fn find(setting: Option<&Path>) -> Option<Typora> {
 /// administrator can change files. Never a folder the user named.
 pub fn find_trusted() -> Option<Typora> {
     let program_files = program_files()?;
-    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let program_files_x86 = program_files_x86();
     let under = |folder: &Path| [Some(&program_files), program_files_x86.as_ref()].into_iter().flatten().any(|root| starts_with_ci(folder, root));
     let typora = recorded().filter(|typora| typora.machine_wide).or_else(|| at(&program_files.join("Typora"), FoundBy::KnownFolder, None, true))?;
     under(&typora.folder).then_some(typora)
@@ -62,12 +65,13 @@ fn starts_with_ci(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
-/// Typora in `folder`, if `Typora.exe` is there.
-fn at(folder: &Path, found_by: FoundBy, version: Option<String>, machine_wide: bool) -> Option<Typora> {
+/// Typora in `folder`, if `Typora.exe` is there. `recorded` is the version its installer wrote down.
+fn at(folder: &Path, found_by: FoundBy, recorded: Option<String>, machine_wide: bool) -> Option<Typora> {
     let exe = folder.join(TYPORA_EXE);
     if !exe.is_file() {
         return None;
     }
+    let version = file_version(&exe).or(recorded);
     let window_html = WINDOW_HTML.iter().map(|relative| folder.join(relative)).find(|path| path.is_file());
     Some(Typora { folder: folder.to_owned(), exe, version, window_html, found_by, machine_wide })
 }
@@ -101,7 +105,7 @@ fn known_folders() -> Vec<PathBuf> {
     let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
     [
         program_files().map(|folder| folder.join("Typora")),
-        env("ProgramFiles(x86)").map(|folder| folder.join("Typora")),
+        program_files_x86().map(|folder| folder.join("Typora")),
         env("LOCALAPPDATA").map(|folder| folder.join(r"Programs\Typora")),
         env("USERPROFILE").map(|folder| folder.join(r"scoop\apps\typora\current")),
     ]

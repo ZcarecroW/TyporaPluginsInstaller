@@ -5,12 +5,16 @@
 //! It fits only that version; restoring is refused for another one.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use pluginkeeper_winsys::time::local;
 
 /// How many copies are kept; the oldest go first.
 const KEEP: usize = 10;
 const PREFIX: &str = "window-";
 const SUFFIX: &str = ".html";
+/// The longest version in a name.
+const MAX_LABEL: usize = 32;
 /// The largest copy read back.
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -20,10 +24,17 @@ pub struct Backup {
     pub path: PathBuf,
     /// The file name, which also names it for restoring.
     pub name: String,
-    /// The Typora version it came from.
+    /// The Typora version it came from, as [`label`] writes it.
     pub typora_version: String,
     pub created: Option<SystemTime>,
     pub size: u64,
+}
+
+/// How a Typora version is written in a copy's name: letters, digits and dots, `unknown` for none.
+/// Compare versions in this form: a copy of "1.15.2-dev" is called "1.15.2dev".
+pub fn label(typora_version: &str) -> String {
+    let label: String = typora_version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').take(MAX_LABEL).collect();
+    if label.is_empty() { "unknown".to_owned() } else { label }
 }
 
 /// The Typora version and the time stamp in a copy's name, if the name is one of ours.
@@ -33,7 +44,7 @@ fn parse_name(name: &str) -> Option<(&str, &str)> {
     let (rest, time) = inner.rsplit_once('-')?;
     let (version, date) = rest.rsplit_once('-')?;
     let digits = |text: &str, len: usize| text.len() == len && text.bytes().all(|b| b.is_ascii_digit());
-    let version_ok = !version.is_empty() && version.len() <= 32 && version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+    let version_ok = !version.is_empty() && version.len() <= MAX_LABEL && version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
     (version_ok && digits(date, 8) && digits(time, 6)).then_some((version, date))
 }
 
@@ -72,17 +83,13 @@ pub fn create(folder: &Path, text: &str, bom: bool, typora_version: &str) -> Res
         }
     }
     std::fs::create_dir_all(folder).map_err(|error| format!("The backup folder {} could not be made: {error}", folder.display()))?;
-    let version: String = typora_version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').take(32).collect();
-    let version = if version.is_empty() { "unknown".to_owned() } else { version };
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let mut path = folder.join(format!("{PREFIX}{version}-{stamp}{SUFFIX}"));
-    // Two copies within one second: the second waits its turn under the next second's name.
-    let mut tries = 0;
-    while path.exists() && tries < 5 {
-        tries += 1;
-        let later = chrono::Local::now() + chrono::Duration::seconds(tries);
-        path = folder.join(format!("{PREFIX}{version}-{}{SUFFIX}", later.format("%Y%m%d-%H%M%S")));
-    }
+    let version = label(typora_version);
+    // Two copies within one second: the second takes the next second's name.
+    let now = SystemTime::now();
+    let path = (0..60)
+        .map(|later| folder.join(format!("{PREFIX}{version}-{}{SUFFIX}", local(now + Duration::from_secs(later), "%Y%m%d-%H%M%S"))))
+        .find(|path| !path.exists())
+        .ok_or_else(|| format!("The backup folder {} has no free name", folder.display()))?;
     std::fs::write(&path, &bytes).map_err(|error| format!("The backup {} could not be written: {error}", path.display()))?;
     for old in list(folder).into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(old.path);
@@ -97,7 +104,7 @@ pub fn restore(folder: &Path, name: &str, window_html: &Path, typora_version: &s
     if name.contains(['\\', '/', ':']) {
         return Err(format!("{name} is not a backup of window.html"));
     }
-    if version != typora_version {
+    if version != label(typora_version) {
         return Err(format!("This backup belongs to Typora {version}; Typora {typora_version} is installed. Restoring it could break Typora."));
     }
     let source = folder.join(name);
@@ -126,6 +133,19 @@ mod tests {
         {
             assert_eq!(parse_name(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_copy_can_be_put_back_whatever_the_version_is_called_and_when_it_is_unknown() {
+        let folder = std::env::temp_dir().join(format!("pluginkeeper-test-label-{}", std::process::id()));
+        for version in ["1.15.2-dev", "", "1.16 (beta)"] {
+            let _ = std::fs::remove_dir_all(&folder);
+            let made = create(&folder, "<html>original</html>", false, version).unwrap().unwrap();
+            let name = made.file_name().unwrap().to_str().unwrap().to_owned();
+            assert_eq!(restore(&folder, &name, &folder.join("window.html"), version), Ok(()), "{version}");
+            assert!(restore(&folder, &name, &folder.join("window.html"), "1.14.18").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

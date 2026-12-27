@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
@@ -24,23 +24,24 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 
-# Local time of day for the status bar and the log.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Local time for the status bar, the logs and the backups' names. The time zone comes from
+# Windows; its rules are compiled in, because Windows has no zone files.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 
 # windows (one version for the whole workspace; each crate names the API families it uses)
-windows = "0.62"
+windows = "0.101"
 # Check this app's installer against the release's checksum list.
 sha2 = "0.11"
 # Unpack the plugin system's release archive.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # ui (one egui version for the whole workspace)
-egui = "0.37"
+egui = "0.38"
 # `clipboard`: without it `ctx.copy_text` and Ctrl+C/Ctrl+V in text fields silently do nothing.
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "wayland", "x11", "persistence"] }
-egui_kittest = "0.37"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "persistence"] }
+egui_kittest = "0.38"
 # Rasterises the interface icons (SVG) into textures.
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.51", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -14,7 +14,9 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use pluginkeeper_winsys::elevate::borrowed_account;
 use pluginkeeper_winsys::tasks::{self, RunLevel, TaskSpec};
+use pluginkeeper_winsys::time;
 use pluginkeeper_winsys::update::{helper_installation, installed_folder};
 
 use crate::files::{self, Paths};
@@ -41,6 +43,11 @@ pub const ARG_BACKGROUND: &str = "--background";
 pub const EXIT_DONE: u32 = 0;
 pub const EXIT_FAILED: u32 = 1;
 pub const EXIT_NOTHING_TO_DO: u32 = 3;
+/// The setup registered the tasks; `window.html` was right already.
+pub const EXIT_ONLY_TASKS: u32 = 4;
+/// The setup repaired Typora, but the tasks were not registered: the UAC prompt was answered with
+/// another account, and they would belong to that one.
+pub const EXIT_OTHER_ACCOUNT: u32 = 5;
 
 /// Which of the tasks exist.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,7 +126,7 @@ pub fn log(line: &str) {
     let grown = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 256 * 1024);
     let file = std::fs::OpenOptions::new().create(true).append(!grown).write(true).truncate(grown).open(&path);
     if let Ok(mut file) = file {
-        let _ = writeln!(file, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        let _ = writeln!(file, "{} {line}", time::log_stamp());
     }
 }
 
@@ -146,15 +153,20 @@ fn failed(message: String) -> Outcome {
 
 /// `--elevated-repair`: puts the loader into the trusted Typora's `window.html`, once, if the
 /// user's plugin system is installed.
+///
+/// Whose plugin system that is cannot be seen when a user without administrator rights had
+/// somebody else type a password into the UAC prompt: this process is that other account then,
+/// with other folders. The app asks for a repair only while the plugin system is installed, and
+/// an administrator has just agreed to it, so the loader goes in. (A task never runs like that.)
 pub fn repair() -> Outcome {
     let Some(typora) = locate::find_trusted() else { return nothing("Repair: no Typora installed under Program Files was found.".to_owned()) };
     let Some(path) = typora.window_html.clone() else { return failed(format!("Repair: Typora in {} has no window.html.", typora.folder.display())) };
     let installed = Paths::for_user().and_then(|paths| files::root(&paths)).and_then(|root| files::installed(&root));
-    if installed.is_none() {
+    if installed.is_none() && borrowed_account().is_none() {
         return nothing("Repair: the plugin system is not installed for this user; window.html was left alone.".to_owned());
     }
     let Some(backups) = backups_folder() else { return failed("Repair: there is no folder for backups.".to_owned()) };
-    let version = typora.version.clone().unwrap_or_else(|| "unknown".to_owned());
+    let version = backups::label(typora.version.as_deref().unwrap_or_default());
     match window_html::add_loader(&path, &backups, &version) {
         Ok(changed) if changed.changed => done(format!("Repair: the loader was written into {} (Typora {version}).", path.display())),
         Ok(_) => nothing(format!("Repair: {} already loads the plugin system.", path.display())),
@@ -194,10 +206,21 @@ pub fn setup() -> Outcome {
         return repaired;
     }
     let Some(folder) = installed_folder() else {
-        return done(format!("{} Silent repairs need the installed version of Plugin Keeper; this copy asks each time.", repaired.message));
+        log("Setup: silent repairs need the installed version of Plugin Keeper; this copy asks each time.");
+        return repaired;
     };
+    if let Some(account) = borrowed_account() {
+        let message =
+            format!("{} The tasks were not registered: the prompt was answered as {account}, not as the user who is signed in.", repaired.message);
+        log(&message);
+        return Outcome { code: EXIT_OTHER_ACCOUNT, message };
+    }
     match register_tasks(&folder.join("pluginkeeper.exe")) {
-        Ok(()) => done(format!("{} Later repairs and updates run without a prompt.", repaired.message)),
+        Ok(()) => {
+            let message = format!("{} Later repairs and updates run without a prompt.", repaired.message);
+            log(&message);
+            Outcome { code: if repaired.code == EXIT_DONE { EXIT_DONE } else { EXIT_ONLY_TASKS }, message }
+        }
         Err(error) => failed(error),
     }
 }

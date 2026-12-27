@@ -8,7 +8,7 @@ Plugin Keeper has three jobs: put the community plugin system where Typora loads
 |---|---|---|---|
 | L0 | `core` | The settings and their file format; the pure logic: the loader tag in `window.html` (`hook`), versions and GitHub releases (`release`), the plugin system's JSON files (`plugins`), the changelog's Markdown (`markdown`) | serde |
 | L1 | `engine` | `Session` (settings, snapshot undo) and the command catalog | L0 |
-| L1 | `winsys` | Windows: registry, processes, scheduled tasks, the UAC prompt, toast notifications, HTTPS through WinHTTP, fonts, the app's window and process, this app's self-update | L0, Windows APIs |
+| L1 | `winsys` | Windows: registry, processes and program versions, replacing files that other programs hold (`files`), the local time (`time`), scheduled tasks, the UAC prompt, toast notifications, HTTPS through WinHTTP, fonts, the app's window and process, this app's self-update | L0, Windows APIs |
 | L2 | `typora` | Everything done to Typora: finding it, `window.html` and its backups, the plugin folder and its junction, unpacking a release, the elevated steps, restarting Typora, one `Status` of it all | L0, L1 |
 | L3 | `ui-egui` | The window, and `Controller` + `Backend`, the app without a window | L0–L2, egui |
 | top | `pluginkeeper`, `pluginkeeper-cli`, `xtask` | Binaries | anything |
@@ -34,7 +34,7 @@ Three things can break, and the overview shows one row for each: the files (`Ins
 
 ## Updates of the plugin system
 
-`typora::net::latest` asks GitHub for the newest release; `files::install_archive` unpacks only `loader.js` and the `<version>\` folder into a staging folder, moves them into place, and writes `loader.json` last (keeping its other settings, like `debug`). Typora running at the time keeps the version it loaded; the previous version folder is kept for it, older ones go. The plugin system's own in-app updater writes the same files, so the two never disagree about what is installed: `loader.json` is the truth.
+`typora::net::latest` asks GitHub for the newest release; `files::install_archive` unpacks only `loader.js` and the `<version>\` folder into a staging folder (each file is read to its end, which is when its checksum is compared), moves them into place, and writes `loader.json` last (keeping its other settings, like `debug`). A folder that cannot be put in place leaves the old one where it was. Typora running at the time keeps the version it loaded; the previous version folder is kept for it, older ones go. The plugin system's own in-app updater writes the same files, so the two never disagree about what is installed: `loader.json` is the truth.
 
 ## The watcher and the decisions
 
@@ -50,9 +50,15 @@ Three things can break, and the overview shows one row for each: the files (`Ins
 
 `Controller::upkeep` decides, in this order: scheduled checks (every *n* hours, and when Typora starts if the last look is older than an hour); installing a new plugin system (setting *Install*); putting the loader back once when it went missing (setting *Auto*, only by a route that needs no prompt; otherwise a notification offers *Repair*); installing a new Plugin Keeper while the window is hidden. A change made while Typora runs sets `restart_reason` and, with the window hidden, sends a notification with a *Restart Typora* button.
 
-A hidden window draws no frames and asks for none: the desktop binary's upkeep thread calls `Controller::tick` every two seconds while the window is hidden, and shows it when the controller asks (`take_show_request`).
+A hidden or minimized window asks for no frames: the desktop binary's upkeep thread calls `Controller::tick` every two seconds while the user cannot see the window (`Window::is_on_screen`), and shows it when the controller asks (`take_show_request`).
 
 A failed look for updates (no network yet right after signing in, a firewall prompt) is tried again after 1, 5, 15 and then every 60 minutes, never later than the regular interval (`RETRY_AFTER`); the status bar says when. A look that works ends the retries.
+
+What fails by itself never repeats at once, or a full disk would mean a download every tick: an installation of the plugin system follows the same waits (`next_core_install`); an update of this app that Windows Installer refused is left to the user for a day (`app_blocked`, from the helper's `outcome.txt`), because each try closes and restarts the app; one whose task never closed the app within ten minutes is noticed (`APP_UPDATE_WAIT`). An update of the plugin system that came by itself never leads to a UAC prompt: a loader missing afterwards is the repair setting's business.
+
+Typora has loaded a change when it was closed since, or when all its processes were replaced by ones started after the change (closed and opened between two looks).
+
+Settings that cannot be read are not an empty file. While another program holds `settings.json`, the app runs on the defaults, saves nothing and does nothing by them (`Controller::unread`), and takes the file over as soon as it can be read; a damaged one is moved aside.
 
 ## Rights
 
@@ -62,11 +68,11 @@ The app runs as the user (`asInvoker`). `typora::elevated::route` picks how `win
 2. **Task**: the scheduled task "Plugin Keeper for Typora - Repair Typora", registered once by `--elevated-setup`, runs `pluginkeeper.exe --elevated-repair` with the highest rights the account has. Only for the MSI-installed copy under Program Files.
 3. **Prompt**: `ShellExecuteEx(runas)` of the same fixed command; the user confirms the UAC prompt.
 
-An elevated step takes no input from the user's side except its fixed argument (and a backup's file name, which it checks): it finds Typora itself through the installer's machine-wide registration under Program Files, and writes only `window.html` there and backups in the installation folder.
+An elevated step takes no input from the user's side except its fixed argument (and a backup's file name, which it checks): it finds Typora itself through the installer's machine-wide registration under Program Files, and writes only `window.html` there and backups in the installation folder. It asks Windows for Program Files, never the environment: a user can set `%ProgramFiles(x86)%` for the processes a task starts. When a user without administrator rights had somebody else answer the prompt, the process runs as that other account (`elevate::borrowed_account`): the repair is done, the tasks are not registered.
 
 ## Self-update
 
-`winsys::update::check` reads this repository's newest release. To install, the app starts the "Update" task; the elevated `--elevated-update` downloads the MSI into `Program Files\Plugin Keeper for Typora\updates` (administrators only), checks it against `SHA256SUMS.txt`, copies itself there as the update helper and exits. The helper (`--apply-update`) asks the app to quit, waits, runs `msiexec /qn`, records the outcome, and starts the new version through the "Start" task, with the user's ordinary rights. The new version reports how it went.
+`winsys::update::check` reads this repository's newest release. To install, the app starts the "Update" task; the elevated `--elevated-update` downloads the MSI into `Program Files\Plugin Keeper for Typora\updates` (administrators only), checks it against `SHA256SUMS.txt`, copies itself there as the update helper and exits. The helper (`--apply-update`) asks the app to quit, waits, runs `msiexec /qn`, records the outcome, deletes the installers of earlier versions (Windows Installer may need the current one to repair the app), and starts the new version through the "Start" task, with the user's ordinary rights. The new version reports how it went.
 
 ## The window
 

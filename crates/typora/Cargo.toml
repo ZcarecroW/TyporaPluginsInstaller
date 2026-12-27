@@ -13,8 +13,7 @@ workspace = true
 [dependencies]
 pluginkeeper-core.workspace = true
 pluginkeeper-winsys.workspace = true
-chrono.workspace = true
 log.workspace = true
 zip.workspace = true
 # The `%APPDATA%\Typora\plugins` junction, as the plugin system's own installer makes it.
-junction = "1"
+junction = "2"

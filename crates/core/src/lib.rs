@@ -179,6 +179,8 @@ pub fn read(bytes: &[u8]) -> Result<Document, FormatError> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(FormatError::TooLarge);
     }
+    // Notepad and older PowerShells put a byte order mark in front.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| FormatError::WrongFormat)?;
     if envelope.format != FORMAT {
         return Err(FormatError::WrongFormat);
@@ -209,6 +211,7 @@ mod tests {
         };
         let bytes = write(&document, "test").unwrap();
         assert_eq!(read(&bytes).unwrap(), document);
+        assert_eq!(read(&[b"\xEF\xBB\xBF", bytes.as_slice()].concat()).unwrap(), document, "saved by an editor that adds a byte order mark");
     }
 
     #[test]

@@ -20,6 +20,7 @@ use pluginkeeper_typora::files::{self, LinkState, Paths};
 use pluginkeeper_typora::status::{self, Status};
 use pluginkeeper_typora::window_html::{self, HookStatus};
 use pluginkeeper_typora::{backups_folder, elevated, net, restart};
+use pluginkeeper_winsys::files::write_atomic;
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -109,7 +110,17 @@ fn main() -> ExitCode {
 
 fn execute(cli: Cli) -> Result<Value, CliError> {
     let settings_path = pluginkeeper_engine::settings_file(std::env::var_os("APPDATA").map(PathBuf::from));
-    let settings = load(&settings_path).unwrap_or_default();
+    // No settings yet are the defaults. Settings that cannot be read are not: changing one would
+    // write the defaults over all the others.
+    let settings = match load(&settings_path) {
+        Ok(settings) => settings,
+        Err(CliError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => Session::default(),
+        Err(error) if matches!(cli.command, Command::Run { .. }) => return Err(error),
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "warning: going on without the settings: {error}");
+            Session::default()
+        }
+    };
     let folder = cli.typora.clone().or_else(|| settings.document().typora_folder.clone().map(PathBuf::from));
     let look = || status::probe(folder.as_deref());
     match cli.command {
@@ -246,8 +257,6 @@ fn load(path: &Path) -> Result<Session, CliError> {
 
 fn save(session: &Session, path: &Path) -> Result<(), CliError> {
     let bytes = session.save().map_err(|source| CliError::Format { path: path.to_owned(), source })?;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|source| CliError::Io { path: folder.to_owned(), source })?;
-    }
-    std::fs::write(path, bytes).map_err(|source| CliError::Io { path: path.to_owned(), source })
+    // The running app reads the file as soon as it changes: never half of it.
+    write_atomic(path, &bytes).map_err(|source| CliError::Io { path: path.to_owned(), source })
 }

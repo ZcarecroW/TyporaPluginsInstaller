@@ -10,11 +10,15 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::tasks::current_user;
 use crate::util::wide;
 
 /// Why an elevated step did not finish.
@@ -54,6 +58,35 @@ pub fn is_elevated() -> bool {
     asked.is_ok() && elevation.TokenIsElevated != 0
 }
 
+/// The name of the user who is signed in to this session, whoever this process runs as.
+fn session_user() -> Option<String> {
+    let mut text = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: both out pointers are writable; on success `text` is a NUL-terminated string that
+    // belongs to the caller.
+    unsafe { WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, WTSUserName, &mut text, &mut bytes) }.ok()?;
+    // SAFETY: the string the call returned.
+    let name = unsafe { text.to_string() }.ok();
+    // SAFETY: allocated by the call above and freed once.
+    unsafe { WTSFreeMemory(text.0.cast()) };
+    name.filter(|name| !name.is_empty())
+}
+
+/// Whether this elevated process belongs to another account than the one signed in: somebody
+/// without administrator rights had an administrator type their password into the UAC prompt.
+/// "The user's folder" is that administrator's then. The account's name where it is so.
+pub fn borrowed_account() -> Option<String> {
+    let (me, signed_in) = (current_user()?, session_user()?);
+    (!same_account(&me, &signed_in)).then_some(me)
+}
+
+/// Whether `DOMAIN\name` names the account `signed_in`. Windows cuts long names for sessions.
+fn same_account(account: &str, signed_in: &str) -> bool {
+    let name = account.rsplit('\\').next().unwrap_or(account).to_lowercase();
+    let signed_in = signed_in.to_lowercase();
+    name == signed_in || (signed_in.chars().count() >= 20 && name.starts_with(&signed_in))
+}
+
 /// Runs `exe` with `args` elevated (the UAC prompt appears) and waits up to `limit` for it.
 /// Returns its exit code.
 pub fn run(exe: &Path, args: &str, limit: Duration) -> Result<u32, ElevateError> {
@@ -90,5 +123,20 @@ pub fn run(exe: &Path, args: &str, limit: Duration) -> Result<u32, ElevateError>
         WAIT_OBJECT_0 if read.is_ok() => Ok(code),
         WAIT_TIMEOUT => Err(ElevateError::TimedOut),
         _ => Err(ElevateError::Failed("The elevated step ended in an unknown way.".to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_is_the_one_signed_in_by_its_name() {
+        assert!(same_account(r"PC\Tom", "tom"));
+        assert!(same_account(r"AzureAD\MaximilianMustermannLang", "MaximilianMustermann"), "a session's name is cut at 20 characters");
+        assert!(!same_account(r"PC\Administrator", "tom"));
+        assert!(!same_account(r"PC\Tomas", "tom"));
+        // This test runs as whoever is signed in (or in a session without a user, which counts as the same).
+        assert_eq!(borrowed_account(), None);
     }
 }

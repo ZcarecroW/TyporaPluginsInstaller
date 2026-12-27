@@ -8,11 +8,12 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    ShowWindow, WM_CLOSE, WM_ENDSESSION,
+    FindWindowExW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, WM_CLOSE, WM_ENDSESSION,
 };
 use windows::core::PCWSTR;
 
+use crate::process::details;
 use crate::util::wide;
 
 /// A top-level window, by its handle. The value is only an address-sized number: every use
@@ -47,17 +48,39 @@ impl Window {
         let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 
-    pub fn is_visible(self) -> bool {
+    /// Whether the window is hidden (in the notification area). A minimized one is not.
+    pub fn is_hidden(self) -> bool {
         // SAFETY: the call takes a window handle by value and tolerates a stale one.
-        unsafe { IsWindowVisible(self.hwnd()) }.as_bool()
+        !unsafe { IsWindowVisible(self.hwnd()) }.as_bool()
     }
 
-    /// The top-level window with exactly this title, hidden ones included.
+    /// Whether the user can see the window: it is shown and not minimized. (To Windows a
+    /// minimized window counts as visible.)
+    pub fn is_on_screen(self) -> bool {
+        // SAFETY: the calls take a window handle by value and tolerate a stale one.
+        unsafe { IsWindowVisible(self.hwnd()).as_bool() && !IsIconic(self.hwnd()).as_bool() }
+    }
+
+    /// The top-level window with exactly this title (hidden ones included) that belongs to a
+    /// process of this program. The title alone is not enough: an Explorer window that shows
+    /// the installation folder may have the same one.
     pub fn find(title: &str) -> Option<Self> {
         let title = wide(OsStr::new(title));
-        // SAFETY: `title` is NUL-terminated and outlives the call; a null class matches any class.
-        let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
-        (!found.is_invalid()).then_some(Self(found.0 as isize))
+        let me = std::env::current_exe().ok()?;
+        let mut last = None;
+        loop {
+            // SAFETY: `title` is NUL-terminated and outlives the call; a null class matches any
+            // class; the search goes on after `last`, a window an earlier turn found.
+            let found = unsafe { FindWindowExW(None, last, PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok().filter(|found| !found.is_invalid())?;
+            let mut pid = 0u32;
+            // SAFETY: a window handle and a writable u32.
+            unsafe { GetWindowThreadProcessId(found, Some(&mut pid)) };
+            let program = details(pid).0;
+            if program.is_some_and(|exe| exe.file_name().zip(me.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))) {
+                return Some(Self(found.0 as isize));
+            }
+            last = Some(found);
+        }
     }
 }
 
@@ -93,9 +116,8 @@ impl Window {
 }
 
 unsafe extern "system" fn end_request_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
-    // SAFETY: a plain query about the window this procedure was called for.
-    let hidden = || !unsafe { IsWindowVisible(hwnd) }.as_bool();
-    if (message == WM_ENDSESSION && wparam.0 != 0) || (message == WM_CLOSE && hidden()) {
+    let window = Window(hwnd.0 as isize);
+    if (message == WM_ENDSESSION && wparam.0 != 0) || (message == WM_CLOSE && window.is_hidden()) {
         // SAFETY: `data` is the pointer `on_end_request` registered, which is never freed.
         let callback = unsafe { &*(data as *const EndCallback) };
         callback();

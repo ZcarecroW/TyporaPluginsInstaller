@@ -263,6 +263,10 @@ pub fn shortcuts(app: &mut App, c: &mut Controller, ctx: &egui::Context) {
         if typing && !shortcut.modifiers.command {
             continue;
         }
+        // Undo and redo while typing mean the typed text, not the last changed setting.
+        if (id == commands::UNDO || id == commands::REDO) && ctx.text_edit_focused() {
+            continue;
+        }
         if ctx.input_mut(|input| input.consume_shortcut(&shortcut)) {
             invoke(app, c, ctx, id);
         }

@@ -17,15 +17,21 @@
 
 use std::io::{Read as _, Seek};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pluginkeeper_core::plugins::{self, Loader, MAX_JSON_BYTES, Manifest};
 use pluginkeeper_core::release::Version;
+use pluginkeeper_winsys::files::rename;
 
 /// The largest release archive accepted. Releases are about 100 KB.
 pub const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 /// The most files an archive may hold, and the most bytes they may unpack to.
 const MAX_ENTRIES: usize = 2000;
 const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
+/// The start of the names of the folders this app works in while it installs.
+const WORK_PREFIX: &str = ".pluginkeeper-";
+/// Work folders older than this were left by a run that was cut short.
+const WORK_FOLDER_LIFE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How many plugin folders are looked at.
 const MAX_PLUGINS: usize = 500;
 
@@ -66,7 +72,8 @@ pub fn link_state(paths: &Paths) -> LinkState {
     match std::fs::read_link(&paths.link) {
         Ok(target) => {
             let target = PathBuf::from(target.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
-            if target.is_dir() { LinkState::Linked(target) } else { LinkState::Broken(target) }
+            // Asked through the link: a link the user made may name its target relative to itself.
+            if paths.link.is_dir() { LinkState::Linked(target) } else { LinkState::Broken(target) }
         }
         Err(_) if metadata.is_dir() => LinkState::Folder,
         Err(_) => LinkState::Broken(paths.link.clone()),
@@ -182,8 +189,9 @@ pub fn plugins(root: &Path) -> Vec<Plugin> {
 ///
 /// The archive's own `loader.json` names its version; its `<version>\` folder and `loader.js`
 /// are unpacked into a staging folder first and moved into place; `loader.json` is written last,
-/// keeping its other settings, so Typora never starts on half an update. Version folders older
-/// than the previous one are removed. Returns the installed version.
+/// keeping its other settings, so Typora never starts on half an update. A step that fails
+/// leaves the installed version as it was. Version folders older than the previous one are
+/// removed. Returns the installed version.
 pub fn install_archive(archive: &[u8], root: &Path) -> Result<Version, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(|error| format!("The download is not a ZIP archive: {error}"))?;
     if zip.len() > MAX_ENTRIES {
@@ -195,7 +203,8 @@ pub fn install_archive(archive: &[u8], root: &Path) -> Result<Version, String> {
     let folder = format!("{version}/");
 
     std::fs::create_dir_all(root).map_err(|error| format!("The folder {} could not be made: {error}", root.display()))?;
-    let staging = root.join(format!(".pluginkeeper-staging-{}", std::process::id()));
+    remove_old_work_folders(root);
+    let staging = root.join(format!("{WORK_PREFIX}staging-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let unpacked = unpack(&mut zip, &staging, |name| name == "loader.js" || name.starts_with(&folder));
     let moved = unpacked.and_then(|()| {
@@ -203,22 +212,19 @@ pub fn install_archive(archive: &[u8], root: &Path) -> Result<Version, String> {
             return Err(format!("The archive for {version} lacks core.js or loader.js."));
         }
         let previous = installed(root).map(|installed| installed.loader.core_version);
-        let target = root.join(version.to_string());
-        if target.exists() {
-            let aside = root.join(format!(".pluginkeeper-old-{version}-{}", std::process::id()));
-            std::fs::rename(&target, &aside).map_err(|error| format!("{} could not be replaced: {error}", target.display()))?;
-            let _ = std::fs::remove_dir_all(&aside);
-        }
-        std::fs::rename(staging.join(version.to_string()), &target)
-            .map_err(|error| format!("{} could not be put in place: {error}", target.display()))?;
+        let aside = root.join(format!("{WORK_PREFIX}old-{version}-{}", std::process::id()));
+        swap_folder(&staging.join(version.to_string()), &root.join(version.to_string()), &aside)?;
         replace_file(&staging.join("loader.js"), &root.join("loader.js"))?;
         let loader_json = root.join("loader.json");
         let existing = read_small(&loader_json);
         let text = plugins::write_loader(existing.as_deref(), version);
         std::fs::write(staging.join("loader.json"), text).map_err(|error| format!("loader.json could not be written: {error}"))?;
         replace_file(&staging.join("loader.json"), &loader_json)?;
-        // Keep the version Typora may still be running from; older ones go.
-        for old in versions(root).into_iter().filter(|old| *old != version && Some(*old) != previous) {
+        // Keep the version Typora may still be running from (when this version was installed over
+        // itself: the newest of the others); older ones go.
+        let others: Vec<Version> = versions(root).into_iter().filter(|other| *other != version).collect();
+        let kept = previous.filter(|previous| *previous != version).or_else(|| others.first().copied());
+        for old in others.into_iter().filter(|old| Some(*old) != kept) {
             let _ = std::fs::remove_dir_all(root.join(old.to_string()));
         }
         Ok(version)
@@ -227,8 +233,38 @@ pub fn install_archive(archive: &[u8], root: &Path) -> Result<Version, String> {
     moved
 }
 
+/// Puts the folder `new` in place of `target`, which may not exist yet; `aside` is where the old
+/// one waits meanwhile. If the new one cannot be put in place, the old one goes back.
+fn swap_folder(new: &Path, target: &Path, aside: &Path) -> Result<(), String> {
+    let replaces = target.exists();
+    if replaces {
+        let _ = std::fs::remove_dir_all(aside);
+        rename(target, aside).map_err(|error| format!("{} could not be replaced: {error}", target.display()))?;
+    }
+    if let Err(error) = rename(new, target) {
+        let back = if replaces { rename(aside, target) } else { Ok(()) };
+        let lost = back.err().map(|why| format!(" The old one could not be put back either ({why}); it is in {}.", aside.display()));
+        return Err(format!("{} could not be put in place: {error}.{}", target.display(), lost.unwrap_or_default()));
+    }
+    if replaces {
+        let _ = std::fs::remove_dir_all(aside);
+    }
+    Ok(())
+}
+
+/// Removes work folders that an earlier run left behind when it was cut short.
+fn remove_old_work_folders(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(WORK_PREFIX)) {
+        let age = entry.metadata().and_then(|metadata| metadata.modified()).ok().and_then(|modified| modified.elapsed().ok());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && age.is_some_and(|age| age > WORK_FOLDER_LIFE) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::rename(from, to).map_err(|error| format!("{} could not be written: {error}", to.display()))
+    rename(from, to).map_err(|error| format!("{} could not be written: {error}", to.display()))
 }
 
 /// One file of the archive, read whole (up to `limit` bytes).
@@ -243,7 +279,8 @@ fn read_entry<R: std::io::Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str,
 }
 
 /// Unpacks the entries whose name (with `/` as separator) `wanted` accepts into `into`. Names
-/// that would land outside `into` are refused, and so are archives that unpack too large.
+/// that would land outside `into` are refused, and so are archives that unpack too large and
+/// files whose content does not match the archive's checksum for them.
 fn unpack<R: std::io::Read + Seek>(zip: &mut zip::ZipArchive<R>, into: &Path, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
     let mut total = 0u64;
     for index in 0..zip.len() {
@@ -268,8 +305,14 @@ fn unpack<R: std::io::Read + Seek>(zip: &mut zip::ZipArchive<R>, into: &Path, wa
             std::fs::create_dir_all(parent).map_err(|error| format!("{} could not be made: {error}", parent.display()))?;
         }
         let mut file = std::fs::File::create(&target).map_err(|error| format!("{} could not be written: {error}", target.display()))?;
-        let limit = entry.size();
-        std::io::copy(&mut (&mut entry).take(limit), &mut file).map_err(|error| format!("{} could not be unpacked: {error}", target.display()))?;
+        // One byte more than the file should have: only a read at the end of the entry checks its
+        // checksum, and a read that stops right at the size never gets there.
+        let size = entry.size();
+        let copied = std::io::copy(&mut (&mut entry).take(size + 1), &mut file)
+            .map_err(|error| format!("{} could not be unpacked: {error}", target.display()))?;
+        if copied != size {
+            return Err(format!("The archive is damaged: {name} is not as long as it says."));
+        }
     }
     Ok(())
 }
@@ -352,6 +395,67 @@ mod tests {
         assert!(install_archive(&bytes.into_inner(), &root).is_err());
         assert_eq!(std::fs::read(root.join("loader.json")).unwrap(), before);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_does_not_match_its_checksum_is_not_installed() {
+        let root = scratch("checksum");
+        install_archive(&archive("2.10.92", &[]), &root).unwrap();
+        // Stored, not compressed, so one changed byte is still a readable archive.
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in
+            [("loader.js", "/* loader */"), ("loader.json", r#"{"coreVersion":"2.10.96"}"#), ("2.10.96/core.js", "/* the whole core */")]
+        {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        assert_eq!(install_archive(&bytes, &scratch("checksum-good")).unwrap(), Version::new(2, 10, 96));
+        let at = bytes.windows(14).position(|window| window == b"the whole core").unwrap();
+        bytes[at] = b'X';
+        let error = install_archive(&bytes, &root).unwrap_err();
+        assert!(error.contains("core.js"), "{error}");
+        let now = installed(&root).unwrap();
+        assert_eq!((now.loader.core_version, now.versions), (Version::new(2, 10, 92), vec![Version::new(2, 10, 92)]));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(scratch("checksum-good"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_replaced_stays_and_the_version_typora_runs_from_is_kept() {
+        let root = scratch("swap");
+        let (target, aside) = (root.join("2.10.96"), root.join(".pluginkeeper-old"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("core.js"), "old").unwrap();
+        // The new folder is not there: the second of the two renames fails.
+        assert!(swap_folder(&root.join("no-such-folder"), &target, &aside).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("core.js")).unwrap(), "old");
+        assert!(!aside.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Typora runs from 2.10.92; 2.10.96 is installed, and then once more over itself.
+        for version in ["2.10.86", "2.10.92", "2.10.96", "2.10.96"] {
+            install_archive(&archive(version, &[]), &root).unwrap();
+        }
+        assert_eq!(installed(&root).unwrap().versions, [Version::new(2, 10, 96), Version::new(2, 10, 92)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_with_a_relative_target_is_not_broken() {
+        let base = scratch("relative-link");
+        let paths = Paths { link: base.join(r"Typora\plugins"), community: base.join("elsewhere") };
+        std::fs::create_dir_all(base.join("mine")).unwrap();
+        std::fs::create_dir_all(base.join("Typora")).unwrap();
+        // Making a symbolic link needs administrator rights or Windows' developer mode.
+        if let Err(error) = std::os::windows::fs::symlink_dir(r"..\mine", &paths.link) {
+            println!("skipped, no right to make a symbolic link: {error}");
+        } else {
+            assert_eq!(link_state(&paths), LinkState::Linked(PathBuf::from(r"..\mine")));
+            assert_eq!(ensure_link(&paths).unwrap(), paths.link, "the user's own link is used, not replaced");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

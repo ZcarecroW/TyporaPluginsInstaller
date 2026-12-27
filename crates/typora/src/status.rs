@@ -90,13 +90,15 @@ pub fn probe(typora_folder: Option<&Path>) -> Status {
 }
 
 /// The cheap signs of change: Typora's processes, and the modification times of
-/// `window.html` and of the plugin folder's `loader.json`.
+/// `window.html`, of the plugin folder's `loader.json` and of the list of plugins switched on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pulse {
     pub running: Vec<u32>,
     pub window_html: Option<(SystemTime, u64)>,
     pub loader: Option<(SystemTime, u64)>,
     pub plugins: Option<SystemTime>,
+    /// `settings\plugins.json`: which plugins are switched on.
+    pub enabled: Option<(SystemTime, u64)>,
 }
 
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -115,6 +117,7 @@ pub fn pulse(status: &Status) -> Pulse {
         window_html: status.typora.as_ref().and_then(|typora| typora.window_html.as_deref()).and_then(stamp),
         loader: link.as_ref().and_then(|link| stamp(&link.join("loader.json"))),
         plugins: link.as_ref().and_then(|link| std::fs::metadata(link.join("plugins")).and_then(|metadata| metadata.modified()).ok()),
+        enabled: link.as_ref().and_then(|link| stamp(&link.join("settings").join("plugins.json"))),
     }
 }
 

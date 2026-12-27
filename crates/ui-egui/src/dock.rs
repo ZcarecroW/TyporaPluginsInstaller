@@ -3,6 +3,8 @@
 
 use egui::{Frame, Margin, RichText, Sense, Ui, vec2};
 use pluginkeeper_core::markdown::{Block, Span};
+use pluginkeeper_typora::backups::label;
+use pluginkeeper_winsys::time::local;
 
 use crate::app::{App, DockTab};
 use crate::controller::{Controller, Level, Loadable};
@@ -147,7 +149,7 @@ fn plugins(app: &mut App, c: &Controller, ui: &mut Ui, t: &Tokens) {
     }
 }
 
-fn changelog(app: &App, c: &Controller, ui: &mut Ui, t: &Tokens) {
+fn changelog(app: &App, c: &mut Controller, ui: &mut Ui, t: &Tokens) {
     let blocks = match &c.live.changelog {
         Loadable::Idle | Loadable::Loading => {
             ui.horizontal(|ui| {
@@ -158,6 +160,10 @@ fn changelog(app: &App, c: &Controller, ui: &mut Ui, t: &Tokens) {
         }
         Loadable::Ready(Err(error)) => {
             wrapped(ui, RichText::new(trf("The changelog could not be loaded: {error}", &[("error", error)])).color(t.status.bad.fg));
+            ui.add_space(t.space.inline);
+            if widgets::button_named(ui, tr("Try again"), tr("Load the changelog again"), Variant::Secondary).clicked() {
+                c.reload_changelog();
+            }
             return;
         }
         Loadable::Ready(Ok(blocks)) => blocks,
@@ -263,7 +269,7 @@ fn backups(app: &mut App, c: &Controller, ui: &mut Ui, t: &Tokens) {
             t,
         ),
     );
-    let current = status.typora.as_ref().and_then(|typora| typora.version.clone()).unwrap_or_default();
+    let current = status.typora.as_ref().map(|typora| label(typora.version.as_deref().unwrap_or_default()));
     if status.backups.is_empty() {
         ui.label(faint(tr("No backups yet."), t));
     }
@@ -274,12 +280,11 @@ fn backups(app: &mut App, c: &Controller, ui: &mut Ui, t: &Tokens) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(trf("Typora {version}", &[("version", &backup.typora_version)])).family(theme::semibold()));
-                let when =
-                    backup.created.map(|time| chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                let when = backup.created.map(|time| local(time, "%Y-%m-%d %H:%M")).unwrap_or_default();
                 ui.label(faint(format!("{when} · {} KB", backup.size.div_ceil(1024)), t));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fits = backup.typora_version == current;
+                let fits = current.as_deref() == Some(backup.typora_version.as_str());
                 let idle = c.live.work.is_none();
                 let name = trf("Restore {name}", &[("name", &backup.name)]);
                 let response = ui.add_enabled_ui(fits && idle, |ui| widgets::button_named(ui, tr("Restore…"), &name, Variant::Secondary)).inner;
@@ -316,7 +321,7 @@ fn log(c: &Controller, ui: &mut Ui, t: &Tokens) {
             Level::Error => t.status.bad.fg,
         };
         ui.horizontal_top(|ui| {
-            let time = chrono::DateTime::<chrono::Local>::from(line.time).format("%H:%M:%S").to_string();
+            let time = local(line.time, "%H:%M:%S");
             ui.label(RichText::new(time).family(egui::FontFamily::Monospace).size(t.font.mono).color(t.text.faint));
             ui.add(egui::Label::new(RichText::new(&line.text).size(t.font.label).color(ink)).wrap());
         });

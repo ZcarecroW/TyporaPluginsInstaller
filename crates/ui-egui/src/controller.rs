@@ -19,6 +19,7 @@ use pluginkeeper_typora::elevated::{self, Route, TaskState};
 use pluginkeeper_typora::restart::Restarted;
 use pluginkeeper_typora::status::Status;
 use pluginkeeper_typora::window_html::HookStatus;
+use pluginkeeper_winsys::files;
 use serde_json::Value;
 
 use crate::backend::{Backend, Done, Outcome, Target, VERSION};
@@ -29,9 +30,20 @@ const FIRST_CHECK: Duration = Duration::from_secs(30);
 /// After a failed look for updates, the next one comes after these waits, one per failure in a
 /// row (the last repeats), never later than the regular interval. Right after signing in the
 /// network is often not up yet: waiting the full interval then left updates unseen for hours.
+/// A failed installation of the plugin system by itself is repeated on the same schedule.
 const RETRY_AFTER: [Duration; 4] = [Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60), Duration::from_secs(60 * 60)];
 /// When Typora starts, the plugin system is looked up again if the last look is older than this.
 const CHECK_ON_TYPORA_START_AFTER: Duration = Duration::from_secs(60 * 60);
+/// An update of this app that failed to install is not tried again by itself for this long: every
+/// try closes the app and starts it again.
+const APP_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// The update task closes this app when it has the installer. An app that is still running this
+/// long after the task was started was not updated.
+const APP_UPDATE_WAIT: Duration = Duration::from_secs(10 * 60);
+/// Tries to read the settings at the start while another program holds the file, and the wait
+/// between two of them.
+const READ_TRIES: u32 = 4;
+const READ_WAIT: Duration = Duration::from_millis(50);
 /// Lines kept in the activity log.
 const LOG_LINES: usize = 300;
 
@@ -141,12 +153,20 @@ pub struct Controller {
     pub window_visible: bool,
     /// Why Typora must restart to load a change made while it ran, if it must.
     pub restart_reason: Option<String>,
+    /// When that change was made: a Typora started later has loaded it.
+    changed_at: SystemTime,
+    /// The user took the loader out of Typora in this run (Remove, or a restored backup): that
+    /// it is missing is no surprise then.
+    pub loader_taken_out: bool,
     /// Where the settings are saved. `None`: nowhere (tests, offscreen rendering).
     config: Option<PathBuf>,
     /// The revision the file and the system last saw.
     synced: Option<u64>,
     /// The settings file's modification time after this app last wrote or read it.
     written: Option<SystemTime>,
+    /// The settings file is there but could not be read (another program holds it): nothing is
+    /// saved, and nothing done by the settings, until it can be.
+    unread: bool,
     checked_file: Option<Instant>,
     /// The autostart setting last handed to Windows.
     autostart_applied: Option<bool>,
@@ -159,10 +179,22 @@ pub struct Controller {
     app_failures: u32,
     /// An automatic repair was tried since the loader went missing; it is tried once.
     auto_repair_tried: bool,
-    /// An automatic app update was started in this run.
-    auto_app_tried: bool,
     /// Install the plugin system as soon as its release is known (the user clicked Install).
     install_core_wanted: bool,
+    /// The installation of the plugin system that runs now was asked for by a click.
+    core_by_click: bool,
+    /// Failed installations of the plugin system in a row, and when the next one may start by itself.
+    core_install_failures: u32,
+    next_core_install: Option<Instant>,
+    /// When the update task for this app was started, and whether by a click.
+    app_update_started: Option<(Instant, bool)>,
+    /// When this app may next update itself without a click.
+    next_app_install: Option<Instant>,
+    /// The version of this app whose installation failed, and until when it is left to the user.
+    app_blocked: Option<(Version, SystemTime)>,
+    /// The newest release known when the changelog was last asked for, and whether an answer is due.
+    changelog_for: Option<Version>,
+    changelog_asked: bool,
     /// The window should be shown (Typora started and something needs the user, or a click on a
     /// notification). The desktop binary takes it.
     show_requested: bool,
@@ -174,10 +206,14 @@ impl Controller {
         Self { backend, ..Self::headless() }
     }
 
-    /// Makes the scheduled update checks due now (tests).
+    /// As if the longest wait had passed: scheduled update checks and repeated installations are
+    /// due now, and an update of this app that still runs has run too long (tests).
     pub fn checks_due_now(&mut self) {
         self.next_core_check = Instant::now();
         self.next_app_check = Instant::now();
+        self.next_core_install = None;
+        self.next_app_install = None;
+        self.app_update_started = self.app_update_started.and_then(|(started, by_click)| Some((started.checked_sub(APP_UPDATE_WAIT)?, by_click)));
     }
 
     /// A controller that touches no file and runs nothing (tests, offscreen rendering).
@@ -188,9 +224,12 @@ impl Controller {
             live: Live::default(),
             window_visible: true,
             restart_reason: None,
+            changed_at: SystemTime::UNIX_EPOCH,
+            loader_taken_out: false,
             config: None,
             synced: None,
             written: None,
+            unread: false,
             checked_file: None,
             autostart_applied: None,
             folder_applied: None,
@@ -199,8 +238,15 @@ impl Controller {
             core_failures: 0,
             app_failures: 0,
             auto_repair_tried: false,
-            auto_app_tried: false,
             install_core_wanted: false,
+            core_by_click: false,
+            core_install_failures: 0,
+            next_core_install: None,
+            app_update_started: None,
+            next_app_install: None,
+            app_blocked: None,
+            changelog_for: None,
+            changelog_asked: false,
             show_requested: false,
         }
     }
@@ -208,21 +254,42 @@ impl Controller {
     /// Loads the settings from `config` (a missing file is the defaults) and starts working.
     pub fn open(config: PathBuf, backend: Backend) -> Self {
         let mut live = Live::default();
-        let session = match std::fs::read(&config) {
+        let mut unread = false;
+        let session = match read_settings(&config) {
             Ok(bytes) => Session::load(&bytes).unwrap_or_else(|error| {
-                // Keep the unreadable file for the user and start fresh rather than refuse to start.
+                // Keep the damaged file for the user and start fresh rather than refuse to start.
                 let aside = config.with_extension("broken.json");
-                let _ = std::fs::rename(&config, &aside);
-                live.notices.push((format!("The settings could not be read ({error}). They were moved to {}.", aside.display()), true));
+                match files::rename(&config, &aside) {
+                    Ok(()) => live.notices.push((format!("The settings could not be read ({error}). They were moved to {}.", aside.display()), true)),
+                    Err(_) => unread = true,
+                }
                 Session::default()
             }),
-            Err(_) => Session::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Session::default(),
+            Err(error) => {
+                // Not the same as no settings: saving the defaults now would replace the user's.
+                log::warn!("pluginkeeper: the settings cannot be read yet: {error}");
+                unread = true;
+                Session::default()
+            }
         };
-        let written = modified(&config);
-        let mut controller = Self { session, backend, live, config: Some(config), written, ..Self::headless() };
+        let written = if unread { None } else { modified(&config) };
+        let mut controller = Self { session, backend, live, config: Some(config), written, unread, ..Self::headless() };
         controller.backend.query_tasks();
         controller.sync();
         controller
+    }
+
+    /// Tells how the last installation of an update of this app went (from the file its elevated
+    /// helper left): a version that failed is not tried again by itself for a day.
+    pub fn app_installation(&mut self, version: Version, succeeded: bool, when: SystemTime) {
+        self.app_blocked = when.checked_add(APP_RETRY_AFTER).filter(|_| !succeeded).map(|until| (version, until));
+    }
+
+    /// Whether the user has to start the update of this app to `version`, because installing it
+    /// by itself failed a short while ago.
+    fn app_update_blocked(&self, version: Version) -> bool {
+        self.app_blocked.is_some_and(|(failed, until)| failed == version && SystemTime::now() < until)
     }
 
     /// Runs a settings command. A failure becomes a notice; a panic inside a command is caught.
@@ -242,6 +309,12 @@ impl Controller {
             }
         };
         self.sync();
+        if self.unread && answer.is_some() {
+            self.live.notices.push((
+                tr("The settings file cannot be read right now, so this change is not saved. It may be in use by another program.").to_owned(),
+                true,
+            ));
+        }
         answer
     }
 
@@ -261,7 +334,7 @@ impl Controller {
 
     /// Saves the settings and brings Windows in line with them, if they changed.
     pub fn sync(&mut self) {
-        if self.session.in_gesture() || self.synced == Some(self.session.revision()) {
+        if self.unread || self.session.in_gesture() || self.synced == Some(self.session.revision()) {
             return;
         }
         self.synced = Some(self.session.revision());
@@ -279,7 +352,7 @@ impl Controller {
                 .session
                 .save()
                 .map_err(|error| error.to_string())
-                .and_then(|bytes| write_atomic(&config, &bytes).map_err(|error| error.to_string()))
+                .and_then(|bytes| files::write_atomic(&config, &bytes).map_err(|error| error.to_string()))
             {
                 Ok(()) => {
                     self.session.mark_saved();
@@ -300,17 +373,28 @@ impl Controller {
         }
         self.checked_file = Some(Instant::now());
         let now = modified(&config);
-        if now.is_none() || now == self.written {
+        if !self.unread && (now.is_none() || now == self.written) {
             return;
         }
+        // Only a file that was read counts as seen: one that another program holds is looked at
+        // again the next time.
+        let bytes = match std::fs::read(&config) {
+            Ok(bytes) => bytes,
+            Err(error) if self.unread && error.kind() == std::io::ErrorKind::NotFound => {
+                self.unread = false;
+                return;
+            }
+            Err(_) => return,
+        };
         self.written = now;
-        let Ok(bytes) = std::fs::read(&config) else { return };
-        if let Ok(session) = Session::load(&bytes)
-            && session.document() != self.session.document()
-        {
+        let Ok(session) = Session::load(&bytes) else { return };
+        let quiet = std::mem::take(&mut self.unread) && self.session.revision() == 0;
+        if session.document() != self.session.document() {
             self.session = session;
             self.synced = None;
-            self.live.notices.push((tr("The settings were changed outside the app and have been reloaded.").to_owned(), false));
+            if !quiet {
+                self.live.notices.push((tr("The settings were changed outside the app and have been reloaded.").to_owned(), false));
+            }
         }
     }
 
@@ -339,7 +423,8 @@ impl Controller {
         self.backend.query_tasks();
     }
 
-    /// Installs (or updates) the plugin system; looks up the newest release first if needed.
+    /// Installs (or updates) the plugin system because the user asked for it; looks up the newest
+    /// release first if needed.
     pub fn install_core(&mut self) {
         let release = match &self.live.core {
             Update::Available(release) | Update::UpToDate(release, _) => release.clone(),
@@ -352,7 +437,12 @@ impl Controller {
                 return;
             }
         };
+        self.start_core_installation(release, true);
+    }
+
+    fn start_core_installation(&mut self, release: Release, by_click: bool) {
         if self.backend.install_core(release.clone()) {
+            self.core_by_click = by_click;
             self.log(Level::Info, trf("Installing the plugin system {version}…", &[("version", &release.version)]));
             self.live.work = Some(Work::InstallingCore(release.version));
             self.live.core = Update::Installing(release);
@@ -426,22 +516,57 @@ impl Controller {
         self.live.status.as_ref().is_some_and(|status| status.installed_copy) && self.live.tasks.is_some_and(|tasks| tasks.update)
     }
 
-    /// Starts the elevated update task: it downloads the new version, closes this app,
-    /// installs, and starts the new version.
+    /// Starts the elevated update task because the user asked for it: it downloads the new
+    /// version, closes this app, installs, and starts the new version.
     pub fn install_app_update(&mut self) {
-        if !self.updates_itself() {
-            return;
-        }
+        self.start_app_update(true);
+    }
+
+    fn start_app_update(&mut self, by_click: bool) {
+        let Some(release) = self.live.app.available().cloned().filter(|_| self.updates_itself()) else { return };
         if self.backend.install_app() {
             self.live.work = Some(Work::StartingAppUpdate);
+            self.live.app = Update::Installing(release);
+            self.app_update_started = Some((Instant::now(), by_click));
+            self.next_app_install = Some(Instant::now() + self.check_interval());
             self.log(Level::Info, tr("Installing the new version of Plugin Keeper. The app closes and starts again."));
         }
     }
 
-    pub fn load_changelog(&mut self) {
-        if self.live.changelog == Loadable::Idle && self.backend.load_changelog() {
-            self.live.changelog = Loadable::Loading;
+    /// The update of this app did not happen: it is on offer again.
+    fn app_update_failed(&mut self, why: String) {
+        let by_click = self.app_update_started.take().is_some_and(|(_, by_click)| by_click);
+        if let Update::Installing(release) = &self.live.app {
+            self.live.app = Update::Available(release.clone());
         }
+        if by_click {
+            self.fail(why);
+        } else {
+            // It is tried again by itself; nothing for the user to do.
+            self.log(Level::Warning, why);
+        }
+    }
+
+    /// Fetches the changelog when it is shown for the first time, and again when a newer release
+    /// of the plugin system is known. Called while it is shown, so an answer that failed waits for
+    /// [`Controller::reload_changelog`].
+    pub fn load_changelog(&mut self) {
+        let newest = self.live.core.release().map(|release| release.version);
+        let outdated = matches!(self.live.changelog, Loadable::Ready(Ok(_))) && newest > self.changelog_for;
+        if (self.live.changelog == Loadable::Idle || outdated) && !self.changelog_asked && self.backend.load_changelog() {
+            self.changelog_asked = true;
+            self.changelog_for = newest;
+            // An older changelog stays in view until the new one is there.
+            if !outdated {
+                self.live.changelog = Loadable::Loading;
+            }
+        }
+    }
+
+    /// Fetches the changelog again after it could not be loaded.
+    pub fn reload_changelog(&mut self) {
+        self.live.changelog = Loadable::Idle;
+        self.load_changelog();
     }
 
     /// Whether the desktop binary should show the window, and forgets the request.
@@ -459,13 +584,23 @@ impl Controller {
             Outcome::Tasks(tasks) => self.live.tasks = Some(tasks),
             Outcome::CoreChecked(result) => self.core_checked(result),
             Outcome::CoreInstalled(result) => self.core_installed(result),
-            Outcome::Repaired(result) => self.finished(result, tr("Repair"), tr("The plugin system's loader was put back into Typora.")),
+            Outcome::Repaired(result) => {
+                self.loader_taken_out &= result.is_err();
+                self.finished(result, tr("Repair"), tr("The plugin system's loader was put back into Typora."));
+            }
             Outcome::SetUp(result) => {
+                self.loader_taken_out &= result.is_err();
                 self.finished(result, tr("Setup"), tr("The plugin system's loader was put into Typora."));
                 self.backend.query_tasks();
             }
-            Outcome::Removed(result) => self.finished(result, tr("Removal"), tr("The plugin system was taken out of Typora.")),
-            Outcome::Restored(result) => self.finished(result, tr("Restore"), tr("Typora's original window.html was put back.")),
+            Outcome::Removed(result) => {
+                self.loader_taken_out |= result.is_ok();
+                self.finished(result, tr("Removal"), tr("The plugin system was taken out of Typora."));
+            }
+            Outcome::Restored(result) => {
+                self.loader_taken_out |= result.is_ok();
+                self.finished(result, tr("Restore"), tr("Typora's original window.html was put back."));
+            }
             Outcome::TyporaRestarted(result) => {
                 self.live.work = None;
                 match result {
@@ -513,11 +648,19 @@ impl Controller {
             Outcome::AppInstallStarted(result) => {
                 self.live.work = None;
                 if let Err(error) = result {
-                    self.live.app = Update::Failed(error.clone());
-                    self.fail(trf("The update of Plugin Keeper could not start: {error}", &[("error", &error)]));
+                    self.app_update_failed(trf("The update of Plugin Keeper could not start: {error}", &[("error", &error)]));
                 }
             }
-            Outcome::Changelog(result) => self.live.changelog = Loadable::Ready(result.map(|text| markdown::parse(&text))),
+            Outcome::Changelog(result) => {
+                self.changelog_asked = false;
+                match (result, &self.live.changelog) {
+                    // A newer one could not be fetched: the one that is there is better than none.
+                    (Err(error), Loadable::Ready(Ok(_))) => {
+                        self.log(Level::Warning, trf("The changelog could not be loaded: {error}", &[("error", &error)]))
+                    }
+                    (result, _) => self.live.changelog = Loadable::Ready(result.map(|text| markdown::parse(&text))),
+                }
+            }
             Outcome::Autostart(result) => match result {
                 Ok(on) => self.live.autostart = Some(on),
                 Err(error) => self.fail(error),
@@ -565,6 +708,7 @@ impl Controller {
             return;
         }
         self.restart_reason = Some(what.to_owned());
+        self.changed_at = SystemTime::now();
         if self.session.document().restart_notice && !self.window_visible {
             self.backend.notify(what, tr("Restart Typora to use it."), &[("restart", tr("Restart Typora")), ("later", tr("Later"))], "restart");
         }
@@ -578,7 +722,11 @@ impl Controller {
         if status.hook.loads() || !status.is_installed() {
             self.auto_repair_tried = false;
         }
-        if loaded_before == Some(true) && status.hook == HookStatus::Missing && status.is_installed() {
+        if status.hook.loads() && self.live.work.is_none() {
+            self.loader_taken_out = false;
+        }
+        let own_work = self.loader_taken_out || matches!(self.live.work, Some(Work::Removing | Work::Restoring));
+        if loaded_before == Some(true) && status.hook == HookStatus::Missing && status.is_installed() && !own_work {
             self.log(Level::Warning, tr("Typora no longer loads the plugin system: a Typora update replaced its window.html."));
         }
         if let (Some(before), Some(now)) = (before.as_ref().and_then(|status| status.installed.as_ref()), status.installed.as_ref())
@@ -593,6 +741,14 @@ impl Controller {
             (Some(true), false) => {
                 self.log(Level::Info, tr("Typora was closed."));
                 self.restart_reason = None;
+            }
+            // Closed and opened again between two looks: other processes, started since.
+            (Some(true), true) if before.as_ref().is_some_and(|before| replaced(before, self.live.status.as_ref())) => {
+                let started = self.live.status.as_ref().and_then(Status::typora_started);
+                if started.is_some_and(|started| started >= filetime(self.changed_at)) {
+                    self.restart_reason = None;
+                }
+                self.typora_started();
             }
             _ => {}
         }
@@ -661,6 +817,7 @@ impl Controller {
 
     fn core_installed(&mut self, result: Result<Version, String>) {
         self.live.work = None;
+        let by_click = std::mem::take(&mut self.core_by_click);
         let release = self.live.core.release().cloned();
         match result {
             Ok(version) => {
@@ -668,15 +825,18 @@ impl Controller {
                 self.log(Level::Info, text.clone());
                 self.live.notices.push((text, false));
                 self.live.failure = None;
+                self.core_install_failures = 0;
+                self.next_core_install = None;
                 if let Some(release) = release {
                     self.live.core = Update::UpToDate(release, SystemTime::now());
                 }
                 let loads = self.live.status.as_ref().is_some_and(|status| status.hook.loads());
                 if loads {
                     self.after_change(&trf("The plugin system {version} is ready.", &[("version", &version)]));
-                } else if self.target().is_some() {
+                } else if by_click && self.target().is_some() {
                     // A first installation: the loader goes in now. This may ask for
-                    // administrator rights; the user clicked Install.
+                    // administrator rights; the user clicked Install. An update that came by
+                    // itself leaves a missing loader to the repair setting (see `upkeep`).
                     self.repair();
                 }
             }
@@ -684,7 +844,16 @@ impl Controller {
                 if let Some(release) = release {
                     self.live.core = Update::Available(release);
                 }
-                self.fail(trf("The plugin system could not be installed: {error}", &[("error", &error)]));
+                self.core_install_failures = self.core_install_failures.saturating_add(1);
+                self.next_core_install = Some(Instant::now() + self.retry_delay(self.core_install_failures));
+                let text = trf("The plugin system could not be installed: {error}", &[("error", &error)]);
+                if by_click || self.core_install_failures == 1 {
+                    self.fail(text);
+                } else {
+                    // It failed again by itself: the user has been told.
+                    self.log(Level::Warning, text.clone());
+                    self.live.failure = Some(text);
+                }
             }
         }
         self.backend.refresh();
@@ -722,7 +891,7 @@ impl Controller {
         if status.typora.is_none() {
             return Some(tr("Typora was not found. Choose its folder in the settings.").to_owned());
         }
-        if status.is_installed() && !status.hook.loads() {
+        if status.is_installed() && !status.hook.loads() && !self.loader_taken_out {
             let automatic = document.repair == RepairMode::Auto && self.route().is_some_and(|route| route != Route::Prompt);
             if !automatic || self.auto_repair_tried {
                 return Some(tr("Typora no longer loads the plugin system. Repair puts it back.").to_owned());
@@ -735,7 +904,7 @@ impl Controller {
             return Some(trf("The plugin system {version} is available.", &[("version", &release.version)]));
         }
         if let Some(release) = self.live.app.available()
-            && (document.app_updates != UpdateMode::Install || !self.updates_itself())
+            && (document.app_updates != UpdateMode::Install || !self.updates_itself() || self.app_update_blocked(release.version))
         {
             return Some(trf("Plugin Keeper {version} is available.", &[("version", &release.version)]));
         }
@@ -762,13 +931,17 @@ impl Controller {
         let (core_updates, repair, app_updates) = (document.core_updates, document.repair, document.app_updates);
         let interval = self.check_interval();
         let now = Instant::now();
+        if self.app_update_started.is_some_and(|(started, _)| now.saturating_duration_since(started) >= APP_UPDATE_WAIT) {
+            let log = elevated::log_file().map_or_else(|| tr("not available").to_owned(), |path| path.display().to_string());
+            self.app_update_failed(trf("The update of Plugin Keeper did not finish. Its log: {log}", &[("log", &log)]));
+        }
         if core_updates != UpdateMode::Off && now >= self.next_core_check {
             self.next_core_check = now + interval;
             if self.backend.check_core() {
                 self.live.core = Update::Checking;
             }
         }
-        if app_updates != UpdateMode::Off && now >= self.next_app_check {
+        if app_updates != UpdateMode::Off && now >= self.next_app_check && self.app_update_started.is_none() {
             self.next_app_check = now + interval;
             if self.backend.check_app() {
                 self.live.app = Update::Checking;
@@ -782,10 +955,11 @@ impl Controller {
         // A new plugin system: installed at once. Typora keeps running the version it loaded.
         if core_updates == UpdateMode::Install
             && installed
-            && let Some(release) = self.live.core.available()
+            && self.next_core_install.is_none_or(|next| now >= next)
+            && let Some(release) = self.live.core.available().cloned()
         {
             self.log(Level::Info, trf("Updating the plugin system to {version}.", &[("version", &release.version)]));
-            self.install_core();
+            self.start_core_installation(release, false);
             return;
         }
         // The loader went missing (a Typora update): put back once, without a prompt.
@@ -817,11 +991,10 @@ impl Controller {
         if app_updates == UpdateMode::Install
             && self.updates_itself()
             && !self.window_visible
-            && !self.auto_app_tried
-            && self.live.app.available().is_some()
+            && self.next_app_install.is_none_or(|next| now >= next)
+            && self.live.app.available().is_some_and(|release| !self.app_update_blocked(release.version))
         {
-            self.auto_app_tried = true;
-            self.install_app_update();
+            self.start_app_update(false);
         }
     }
 
@@ -864,22 +1037,30 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
-/// Writes through a temporary file beside the destination, so a crash never leaves half a file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
+/// The settings file's bytes; waits a moment for a program that holds the file (a virus scanner
+/// right after the sign-in).
+fn read_settings(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 1;
+    loop {
+        match std::fs::read(path) {
+            Err(error) if files::is_held(&error) && tries < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_WAIT);
+            }
+            other => return other,
+        }
     }
-    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("settings");
-    let staged = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::File::create(&staged)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&staged, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    result
+}
+
+/// Whether none of the Typora processes of `before` runs any more.
+fn replaced(before: &Status, now: Option<&Status>) -> bool {
+    now.is_some_and(|now| before.running.iter().all(|process| !now.running.contains(process)))
+}
+
+/// `time` as Windows counts it for processes: steps of 100 ns since 1601.
+pub fn filetime(time: SystemTime) -> u64 {
+    /// Seconds from 1601 to 1970.
+    const EPOCH: u64 = 11_644_473_600;
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    u64::try_from((u128::from(EPOCH) * 1_000_000_000 + since.as_nanos()) / 100).unwrap_or(u64::MAX)
 }

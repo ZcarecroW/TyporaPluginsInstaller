@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pluginkeeper_core::hook::{self, HookState};
+use pluginkeeper_winsys::files::rename;
 
 use crate::backups;
 
@@ -121,7 +122,7 @@ pub fn write(path: &Path, text: &str, bom: bool) -> Result<(), String> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&staged, path)
+        rename(&staged, path)
     })();
     result.map_err(|error| {
         let _ = std::fs::remove_file(&staged);

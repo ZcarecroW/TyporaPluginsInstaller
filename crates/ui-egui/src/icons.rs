@@ -94,8 +94,14 @@ fn rasterize(icon: Icon, pixels: u32) -> Option<ColorImage> {
     rasterize_svg(if from_16_grid(pixels) { icon.svg_16() } else { icon.svg() }, pixels)
 }
 
+/// The drawing of an SVG file. The icons hold shapes only, so no fonts and no pictures are resolved.
+fn parse(svg: &[u8]) -> Option<resvg::usvg::Tree> {
+    use resvg::usvg::{Options, Resolvers, Tree};
+    Tree::from_data(svg, &Options::default(), &Resolvers::default()).ok()
+}
+
 fn rasterize_svg(svg: &[u8], pixels: u32) -> Option<ColorImage> {
-    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let tree = parse(svg)?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixels, pixels)?;
     let scale = pixels as f32 / tree.size().width().max(1.0);
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
@@ -134,7 +140,7 @@ pub fn app_icon_rgba(pixels: u32) -> Option<Vec<u8>> {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="2" y="2" width="44" height="44" rx="10" fill="{GROUND}"/><g transform="translate(9 9) scale(1.25)">{shapes}</g></svg>"#
     );
-    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &resvg::usvg::Options::default()).ok()?;
+    let tree = parse(svg.as_bytes())?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixels, pixels)?;
     let scale = pixels as f32 / 48.0;
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
@@ -222,7 +228,7 @@ mod tests {
         for icon in Icon::ALL.iter().copied() {
             for pixels in [16, 24] {
                 let image = rasterize(icon, pixels).unwrap();
-                assert!(image.pixels.iter().any(|pixel| pixel.a() > 0), "{icon:?} is empty at {pixels} pixels");
+                assert!(image.pixels().iter().any(|pixel| pixel.a() > 0), "{icon:?} is empty at {pixels} pixels");
             }
         }
     }
@@ -233,7 +239,7 @@ mod tests {
         // that a stroke covers fully. From the 16 grid most stroke pixels are solid.
         let solid_share = |svg: &[u8], pixels: u32| {
             let image = rasterize_svg(svg, pixels).unwrap();
-            let inked: Vec<u8> = image.pixels.iter().map(|pixel| pixel.a()).filter(|alpha| *alpha > 0).collect();
+            let inked: Vec<u8> = image.pixels().iter().map(|pixel| pixel.a()).filter(|alpha| *alpha > 0).collect();
             inked.iter().filter(|alpha| **alpha > 230).count() as f32 / inked.len() as f32
         };
         assert!(from_16_grid(16) && !from_16_grid(24) && from_16_grid(32) && !from_16_grid(48));
@@ -264,7 +270,7 @@ mod tests {
         // The question "would SVG not stay sharp at 150 %?": 24 points are 36 pixels there, and
         // the 24 grid scaled by 1.5 puts half its strokes between two pixels.
         let solid_share = |image: ColorImage| {
-            let inked: Vec<u8> = image.pixels.iter().map(|pixel| pixel.a()).filter(|alpha| *alpha > 0).collect();
+            let inked: Vec<u8> = image.pixels().iter().map(|pixel| pixel.a()).filter(|alpha| *alpha > 0).collect();
             inked.iter().filter(|alpha| **alpha > 230).count() as f32 / inked.len() as f32
         };
         let pixels = glyph_pixels(1.5, 24.0);

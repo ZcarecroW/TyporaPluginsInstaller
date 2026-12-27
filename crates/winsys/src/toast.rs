@@ -77,7 +77,7 @@ pub fn show(app_id: &str, toast: &Toast<'_>, clicked: impl Fn(&str) + Send + Syn
     notification.SetTag(&HSTRING::from(toast.tag)).map_err(fail)?;
     let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_: Ref<ToastNotification>, args: Ref<IInspectable>| {
         let argument = args.as_ref().and_then(|args| args.cast::<ToastActivatedEventArgs>().ok()).and_then(|args| args.Arguments().ok());
-        clicked(&argument.map(|argument| argument.to_string()).unwrap_or_default());
+        clicked(&argument.map(|argument| argument.to_string_lossy()).unwrap_or_default());
         Ok(())
     });
     notification.Activated(&handler).map_err(fail)?;
@@ -117,7 +117,7 @@ mod tests {
         let _com = ComGuard::new();
         let history = ToastNotificationManager::History().unwrap().GetHistoryWithId(&HSTRING::from("dev.zcarecrow.pluginkeeper")).unwrap();
         for toast in history {
-            println!("tag={} {}", toast.Tag().unwrap(), toast.Content().unwrap().GetXml().unwrap());
+            println!("tag={} {}", toast.Tag().unwrap().to_string_lossy(), toast.Content().unwrap().GetXml().unwrap().to_string_lossy());
         }
     }
 

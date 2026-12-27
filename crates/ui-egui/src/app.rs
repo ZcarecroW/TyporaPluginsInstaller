@@ -92,7 +92,7 @@ pub struct Services {
     pub hide: Option<Box<dyn Fn()>>,
     /// Set from outside the window (the notification-area menu) to ask the app to quit.
     pub quit_requested: Option<Arc<AtomicBool>>,
-    /// Whether the native window is shown. A hidden window may still run a frame when asked to
+    /// Whether the user can see the native window (minimized counts as not). A hidden window may still run a frame when asked to
     /// repaint, so the frame itself proves nothing.
     pub visible: Option<Box<dyn Fn() -> bool>>,
 }
@@ -517,6 +517,13 @@ fn banner(c: &Controller) -> Option<Notice> {
         ));
     }
     if !status.hook.loads() && c.live.work.is_none() {
+        if c.loader_taken_out {
+            return Some((
+                Tone::Info,
+                tr("Typora starts without the plugin system, as you asked. Repair puts it back.").to_owned(),
+                vec![("Repair", menus::REPAIR)],
+            ));
+        }
         let text = match &status.hook {
             pluginkeeper_typora::window_html::HookStatus::Unreadable(why) => trf("Typora's window.html cannot be used: {why}", &[("why", why)]),
             _ => tr("Typora no longer loads the plugin system, most likely because Typora was updated.").to_owned(),
@@ -593,7 +600,7 @@ pub fn summary_tone(summary: Summary) -> Option<Tone> {
 
 /// The local time of day, as `HH:MM`.
 pub fn clock(time: std::time::SystemTime) -> String {
-    chrono::DateTime::<chrono::Local>::from(time).format("%H:%M").to_string()
+    pluginkeeper_winsys::time::local(time, "%H:%M")
 }
 
 impl eframe::App for App {

@@ -16,13 +16,15 @@ use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use pluginkeeper_core::release::{self, Release, SUMS, THIS_APP, Version};
 use sha2::{Digest, Sha256};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::core::GUID;
 
+use crate::files;
 use crate::http::{self, Get};
 use crate::util::windows_dir;
 
@@ -48,15 +50,26 @@ pub fn check(current: &str) -> Result<Release, String> {
     release::parse_release(&body, THIS_APP, &[SUMS], |version| vec![release::installer_name(version)])
 }
 
-/// Program Files, asked from Windows.
+/// Program Files, asked from Windows. Never from the environment: `%ProgramFiles%` and its
+/// kind are variables that the user, and any program running as the user, can set for the
+/// processes that a scheduled task starts with administrator rights.
 pub fn program_files() -> Option<PathBuf> {
+    known_folder(&FOLDERID_ProgramFiles)
+}
+
+/// Program Files for 32-bit programs, asked from Windows (see [`program_files`]).
+pub fn program_files_x86() -> Option<PathBuf> {
+    known_folder(&FOLDERID_ProgramFilesX86)
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: a known folder id and no token; the returned string is freed below.
-    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) }.ok()?;
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
     // SAFETY: Windows returned a valid NUL-terminated string.
-    let program_files = unsafe { path.to_string() }.ok();
+    let folder = unsafe { path.to_string() }.ok();
     // SAFETY: the string was allocated by the call above and is freed once.
     unsafe { CoTaskMemFree(Some(path.0 as *const c_void)) };
-    program_files.map(PathBuf::from)
+    folder.map(PathBuf::from)
 }
 
 /// The folder this copy of the app was installed to by the MSI, or `None` for a portable copy
@@ -135,7 +148,7 @@ pub fn download(release: &Release, folder: &Path, current: &str, cancel: &Atomic
         let _ = std::fs::remove_file(&partial);
         return Err(error);
     }
-    std::fs::rename(&partial, &target).map_err(|error| format!("The installer could not be saved: {error}"))?;
+    files::rename(&partial, &target).map_err(|error| format!("The installer could not be saved: {error}"))?;
     Ok(target)
 }
 
@@ -193,27 +206,67 @@ pub fn outcome_file(folder: &Path) -> PathBuf {
     folder.join(UPDATES).join("outcome.txt")
 }
 
-/// Removes downloaded installers and the helper from an earlier update. Files in use stay until
-/// the next time. The log and the outcome stay.
-pub fn clean_up(folder: &Path) {
+/// Removes the installers of earlier updates and what a broken download left, once `installed` is
+/// in place. That one stays: Windows Installer asks for it when it has to repair the app. Files
+/// in use (the helper itself), the log and the outcome stay too. Needs administrator rights, like
+/// everything that changes the installation folder, so the update helper does it.
+pub fn clean_up(folder: &Path, installed: &Path) {
     let Ok(entries) = std::fs::read_dir(folder.join(UPDATES)) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let keep = name.eq_ignore_ascii_case("install.log") || name.eq_ignore_ascii_case("outcome.txt");
-        if !keep && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        let ours = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("msi") || extension.eq_ignore_ascii_case("part"));
+        if ours && path.file_name() != installed.file_name() && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
 
-/// What the last installation left behind: the version it was for and the installer's code.
-pub fn read_outcome(folder: &Path) -> Option<(Version, u32)> {
-    let text = std::fs::read_to_string(outcome_file(folder)).ok()?;
+/// How the last installation of an update went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastInstallation {
+    pub version: Version,
+    /// Windows Installer's exit code; see [`installer_succeeded`].
+    pub code: u32,
+    pub when: SystemTime,
+}
+
+/// What the last installation left behind.
+pub fn read_outcome(folder: &Path) -> Option<LastInstallation> {
+    let file = outcome_file(folder);
+    let text = std::fs::read_to_string(&file).ok()?;
     let (version, code) = text.trim().split_once(' ')?;
-    Some((Version::parse(version)?, code.parse().ok()?))
+    let when = std::fs::metadata(&file).ok()?.modified().ok()?;
+    Some(LastInstallation { version: Version::parse(version)?, code: code.parse().ok()?, when })
 }
 
 /// Records the outcome of an installation (by the elevated helper).
 pub fn write_outcome(folder: &Path, version: Version, code: u32) {
     let _ = std::fs::write(outcome_file(folder), format!("{version} {code}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_an_update_only_the_installers_of_earlier_ones_go() {
+        let folder = std::env::temp_dir().join(format!("pluginkeeper-test-updates-{}", std::process::id()));
+        let updates = folder.join(UPDATES);
+        std::fs::create_dir_all(&updates).unwrap();
+        let new = updates.join("pluginkeeper-0.3.0-windows-x64.msi");
+        for name in ["pluginkeeper-0.2.0-windows-x64.msi", "pluginkeeper-0.2.1-windows-x64.msi", "pluginkeeper-0.2.9-windows-x64.msi.part", HELPER] {
+            std::fs::write(updates.join(name), "x").unwrap();
+        }
+        std::fs::write(&new, "x").unwrap();
+        write_outcome(&folder, Version::new(0, 3, 0), 1603);
+        clean_up(&folder, &new);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&updates).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["outcome.txt", "pluginkeeper-0.3.0-windows-x64.msi", HELPER]);
+        // What the helper wrote down is what the app reads after its next start.
+        let last = read_outcome(&folder).unwrap();
+        assert_eq!((last.version, last.code, installer_succeeded(last.code)), (Version::new(0, 3, 0), 1603, false));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

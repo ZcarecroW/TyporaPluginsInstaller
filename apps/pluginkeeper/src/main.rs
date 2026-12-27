@@ -23,14 +23,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use pluginkeeper_core::release::Version;
 use pluginkeeper_typora::elevated;
 use pluginkeeper_ui_egui::{APP_ID, APP_NAME, App, Backend, Controller, Services, backend, icons, window};
 use pluginkeeper_winsys::window::{SingleInstance, Window, error_box};
-use pluginkeeper_winsys::{shell, tasks, update};
+use pluginkeeper_winsys::{shell, tasks, time, update};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -103,17 +103,14 @@ fn main() -> ExitCode {
 
     init_logging();
     log::info!("pluginkeeper: {} starting{}", env!("CARGO_PKG_VERSION"), if background { " in the background" } else { "" });
-    let installed = update::installed_folder();
-    if let Some(folder) = &installed {
-        update::clean_up(folder);
-    }
+    let last_update = update::installed_folder().as_deref().and_then(update::read_outcome);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("internal error: {info}");
         previous(info);
     }));
     backend::register_notifications(notification_icon().as_deref());
-    let update_notice = update_notice(installed.as_deref());
+    let update_notice = last_update.and_then(update_notice);
 
     let hwnd = Arc::new(AtomicIsize::new(0));
     let quit = Arc::new(AtomicBool::new(false));
@@ -122,11 +119,7 @@ fn main() -> ExitCode {
         let (quit, hwnd, repaint) = (quit.clone(), hwnd.clone(), repaint.clone());
         pluginkeeper_winsys::window::on_signal(QUIT_SIGNAL, move || {
             log::info!("pluginkeeper: asked to quit by another process");
-            quit.store(true, Ordering::Relaxed);
-            // The window notices the flag in its next frame; a hidden window draws none, so show it.
-            if let Some(window) = window_of(&hwnd) {
-                window.show();
-            }
+            ask_to_quit(&quit, &hwnd);
             if let Ok(ctx) = repaint.lock()
                 && let Some(ctx) = ctx.as_ref()
             {
@@ -172,6 +165,9 @@ fn main() -> ExitCode {
             let backend = Backend::start(move || wake.request_repaint(), None);
             let settings = pluginkeeper_engine::settings_file(std::env::var_os("APPDATA").map(PathBuf::from));
             let mut opened = Controller::open(settings, backend);
+            if let Some(last) = last_update {
+                opened.app_installation(last.version, update::installer_succeeded(last.code), last.when);
+            }
             if let Some((text, failed)) = update_notice {
                 // Started in the background (after an update the helper starts it that way): the
                 // window's own notice would go unseen, so Windows says it.
@@ -214,6 +210,16 @@ fn main() -> ExitCode {
             error_box(APP_NAME, &format!("Plugin Keeper could not open its window.\n\n{error}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Asks the app to end. A window that is shown or minimized notices the flag in its next frame
+/// (the caller asks for one). A hidden one draws none: asked to close, it ends the app at once
+/// (see [`Window::on_end_request`]), without flashing up first.
+fn ask_to_quit(quit: &AtomicBool, hwnd: &AtomicIsize) {
+    quit.store(true, Ordering::Relaxed);
+    if let Some(window) = window_of(hwnd).filter(|window| window.is_hidden()) {
+        window.close();
     }
 }
 
@@ -298,6 +304,9 @@ fn apply_update(installer: &Path) -> ExitCode {
     pluginkeeper_winsys::window::send_signal(QUIT_SIGNAL);
     if !wait_for_instance_to_end() {
         elevated::log("Update: the app did not close; the update was not installed.");
+        // It was asked to close and may still do so: then it has to come back. While it runs, a
+        // second start does nothing.
+        let _ = tasks::run(elevated::TASK_START);
         return ExitCode::FAILURE;
     }
     elevated::log(&format!("Update: installing {}", installer.display()));
@@ -307,6 +316,9 @@ fn apply_update(installer: &Path) -> ExitCode {
     });
     elevated::log(&format!("Update: Windows Installer finished with code {code}"));
     update::write_outcome(&folder, version, code);
+    if update::installer_succeeded(code) {
+        update::clean_up(&folder, installer);
+    }
     if let Err(error) = tasks::run(elevated::TASK_START) {
         elevated::log(&format!("Update: the app could not be started again: {error}"));
     }
@@ -314,9 +326,8 @@ fn apply_update(installer: &Path) -> ExitCode {
 }
 
 /// After an update: what to tell the user once, as (text, is an error).
-fn update_notice(installed: Option<&Path>) -> Option<(String, bool)> {
-    let folder = installed?;
-    let (version, code) = update::read_outcome(folder)?;
+fn update_notice(last: update::LastInstallation) -> Option<(String, bool)> {
+    let update::LastInstallation { version, code, .. } = last;
     let marker = pluginkeeper_typora::local_folder()?.join("last-update-outcome.txt");
     let seen = std::fs::read_to_string(&marker).unwrap_or_default();
     let key = format!("{version} {code}");
@@ -330,7 +341,7 @@ fn update_notice(installed: Option<&Path>) -> Option<(String, bool)> {
     if update::installer_succeeded(code) {
         Some((format!("Plugin Keeper was updated to {}.", env!("CARGO_PKG_VERSION")), false))
     } else {
-        let log = update::installer_log(folder);
+        let log = update::installer_log(&update::installed_folder()?);
         Some((
             format!(
                 "The update to Plugin Keeper {version} could not be installed (Windows Installer code {code}). The details are in {}.",
@@ -370,7 +381,7 @@ fn notification_icon() -> Option<PathBuf> {
 }
 
 /// A hidden window draws no frames, and the controller's upkeep happens once per frame. While
-/// the window is hidden this thread does it instead, and shows the window when the controller
+/// the window is hidden or minimized this thread does it instead, and shows the window when the controller
 /// asks for it (Typora started and something needs the user, or a notification was clicked).
 fn tick_while_hidden(controller: Arc<Mutex<Controller>>, hwnd: Arc<AtomicIsize>) {
     let spawned = std::thread::Builder::new().name("pluginkeeper-hidden-tick".to_owned()).spawn(move || {
@@ -379,7 +390,7 @@ fn tick_while_hidden(controller: Arc<Mutex<Controller>>, hwnd: Arc<AtomicIsize>)
             let Some(window) = window_of(&hwnd) else { continue };
             let show = match controller.try_lock() {
                 Ok(mut controller) => {
-                    if !window.is_visible() {
+                    if !window.is_on_screen() {
                         controller.window_visible = false;
                         controller.tick();
                     }
@@ -426,7 +437,7 @@ fn services(hwnd: &Arc<AtomicIsize>, quit: &Arc<AtomicBool>, has_tray: bool) -> 
         quit_requested: Some(quit.clone()),
         visible: Some(Box::new({
             let hwnd = hwnd.clone();
-            move || window_of(&hwnd).is_some_and(Window::is_visible)
+            move || window_of(&hwnd).is_some_and(Window::is_on_screen)
         })),
     }
 }
@@ -463,12 +474,12 @@ impl Tray {
                 ctx.request_repaint();
             }
         };
-        let (menu_show, menu_controller, menu_quit, menu_ctx) = (show.clone(), controller.clone(), quit.clone(), ctx.clone());
+        let (menu_show, menu_controller, menu_quit, menu_ctx, menu_hwnd) =
+            (show.clone(), controller.clone(), quit.clone(), ctx.clone(), hwnd.clone());
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| match event.id.0.as_str() {
             MENU_OPEN => menu_show(),
             MENU_CHECK | MENU_RESTART => {
-                // Busy only for a moment while a frame or the upkeep thread holds it; then the click is dropped.
-                if let Ok(mut controller) = menu_controller.try_lock() {
+                if let Some(mut controller) = lock_soon(&menu_controller) {
                     if event.id.0 == MENU_CHECK {
                         controller.check_now();
                     } else {
@@ -478,9 +489,8 @@ impl Tray {
                 menu_ctx.request_repaint();
             }
             MENU_QUIT => {
-                // The window notices the flag in its next frame; a hidden window draws none, so show it.
-                menu_quit.store(true, Ordering::Relaxed);
-                menu_show();
+                ask_to_quit(&menu_quit, &menu_hwnd);
+                menu_ctx.request_repaint();
             }
             _ => {}
         })));
@@ -491,6 +501,21 @@ impl Tray {
         }));
         Some(Self { _icon: icon })
     }
+}
+
+/// The controller, once the upkeep thread is done with it (a few milliseconds at most). `None`
+/// when it stays taken: this may run inside a frame that holds it (a folder dialog is open),
+/// where waiting for good would hang the app.
+fn lock_soon(controller: &Mutex<Controller>) -> Option<MutexGuard<'_, Controller>> {
+    for _ in 0..20 {
+        match controller.try_lock() {
+            Ok(controller) => return Some(controller),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    log::warn!("pluginkeeper: busy, a click in the notification area's menu was dropped");
+    None
 }
 
 /// Logs to `%LOCALAPPDATA%\Plugin Keeper for Typora\pluginkeeper.log`: a release build has no console.
@@ -504,7 +529,7 @@ fn init_logging() {
             if !self.enabled(record.metadata()) || !(record.target().starts_with("pluginkeeper") || record.level() <= log::Level::Warn) {
                 return;
             }
-            let line = format!("{} {:<5} {}\n", chrono_like_now(), record.level(), record.args());
+            let line = format!("{} {:<5} {}\n", time::log_stamp(), record.level(), record.args());
             if cfg!(debug_assertions) {
                 eprint!("{line}");
             }
@@ -525,9 +550,4 @@ fn init_logging() {
     if log::set_boxed_logger(Box::new(FileLog(Mutex::new(file)))).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
-}
-
-/// The local date and time, for log lines.
-fn chrono_like_now() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }

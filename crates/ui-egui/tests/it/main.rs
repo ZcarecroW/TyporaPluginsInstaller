@@ -15,7 +15,7 @@ use pluginkeeper_core::release::Version;
 use pluginkeeper_core::{RepairMode, UpdateMode};
 use pluginkeeper_engine::commands;
 use pluginkeeper_typora::status::Status;
-use pluginkeeper_ui_egui::backend::Outcome;
+use pluginkeeper_ui_egui::backend::{Done, Outcome};
 use pluginkeeper_ui_egui::controller::Controller;
 use pluginkeeper_ui_egui::dialogs::Dialog;
 use pluginkeeper_ui_egui::{App, Backend, UiState};
@@ -213,6 +213,244 @@ fn a_failed_look_for_updates_is_tried_again_soon_then_less_often_and_never_later
     assert_eq!(c.live.core_retry, None);
 }
 
+#[test]
+fn a_failed_installation_is_tried_again_later_and_not_at_once() {
+    let (mut c, jobs) = recording();
+    c.window_visible = false;
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    c.take(Outcome::CoreChecked(Ok(fixture::release(Version::new(2, 10, 96)))));
+    // Before 0.3 every tick after a failure started the next download.
+    for _ in 0..5 {
+        c.tick();
+        c.take(Outcome::CoreInstalled(Err("the folder is in use".to_owned())));
+    }
+    assert_eq!(asked(&jobs, "installCore"), 1);
+    assert!(c.attention().is_some_and(|text| text.contains("in use")));
+    c.checks_due_now();
+    c.tick();
+    c.take(Outcome::CoreChecked(Ok(fixture::release(Version::new(2, 10, 96)))));
+    c.tick();
+    assert_eq!(asked(&jobs, "installCore"), 2, "after the wait it is tried again");
+    c.take(Outcome::CoreInstalled(Err("the folder is in use".to_owned())));
+    assert_eq!(asked(&jobs, "notify"), 1, "the user hears about it once");
+    // A click does not wait.
+    c.install_core();
+    assert_eq!(asked(&jobs, "installCore"), 3);
+    c.take(Outcome::CoreInstalled(Ok(Version::new(2, 10, 96))));
+    assert_eq!(c.live.failure, None);
+}
+
+#[test]
+fn an_update_by_itself_leaves_a_missing_loader_to_the_repair_setting() {
+    let html = PathBuf::from(r"Z:\no\such\window.html");
+    let missing = || with_window_html(fixture::after_typora_update(), html.clone());
+    let (mut c, jobs) = recording();
+    c.run(commands::SET_REPAIR, json!({ "mode": "off" }));
+    c.take(Outcome::Status(Box::new(missing())));
+    c.take(Outcome::CoreChecked(Ok(fixture::release(Version::new(2, 10, 96)))));
+    c.tick();
+    assert_eq!(asked(&jobs, "installCore"), 1);
+    c.take(Outcome::CoreInstalled(Ok(Version::new(2, 10, 96))));
+    c.tick();
+    assert_eq!((asked(&jobs, "repair"), asked(&jobs, "setup")), (0, 0), "no UAC prompt out of the blue, and repairs are off");
+    // The user clicked Install: now the loader belongs to it.
+    c.install_core();
+    c.take(Outcome::CoreInstalled(Ok(Version::new(2, 10, 96))));
+    assert_eq!(asked(&jobs, "repair") + asked(&jobs, "setup"), 1);
+}
+
+#[test]
+fn a_typora_closed_and_opened_between_two_looks_has_loaded_the_change() {
+    use pluginkeeper_ui_egui::controller::filetime;
+    let running = |pid: u32, started: SystemTime| Status { running: vec![(pid, Some(filetime(started)))], ..fixture::active() };
+    let (now, minute) = (SystemTime::now(), Duration::from_secs(60));
+    let changed = |c: &mut Controller| {
+        c.take(Outcome::Status(Box::new(running(10, now - 10 * minute))));
+        c.take(Outcome::CoreInstalled(Ok(Version::new(2, 10, 96))));
+        assert!(c.restart_reason.is_some());
+    };
+    let (mut c, _) = recording();
+    changed(&mut c);
+    c.take(Outcome::Status(Box::new(running(20, now + minute))));
+    assert_eq!(c.restart_reason, None);
+    // Opened again before the change was made: it runs the old version.
+    let (mut c, _) = recording();
+    changed(&mut c);
+    c.take(Outcome::Status(Box::new(running(20, now - minute))));
+    assert!(c.restart_reason.is_some());
+    // One more process of the same Typora is not a restart.
+    let (mut c, _) = recording();
+    changed(&mut c);
+    let mut two = running(10, now - 10 * minute);
+    two.running.push((21, Some(filetime(now + minute))));
+    c.take(Outcome::Status(Box::new(two)));
+    assert!(c.restart_reason.is_some());
+}
+
+#[test]
+fn the_changelog_is_fetched_again_for_a_newer_release_and_after_a_failure() {
+    use pluginkeeper_ui_egui::controller::Loadable;
+    let (mut c, jobs) = recording();
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    c.load_changelog();
+    c.take(Outcome::Changelog(Err("offline".to_owned())));
+    c.load_changelog();
+    assert_eq!(asked(&jobs, "changelog"), 1, "it is called once per frame: no endless retries");
+    c.reload_changelog();
+    assert_eq!((asked(&jobs, "changelog"), &c.live.changelog), (2, &Loadable::Loading));
+    c.take(Outcome::Changelog(Ok("## v2.10.92".to_owned())));
+    c.load_changelog();
+    assert_eq!(asked(&jobs, "changelog"), 2);
+
+    c.take(Outcome::CoreChecked(Ok(fixture::release(Version::new(2, 10, 96)))));
+    c.load_changelog();
+    c.load_changelog();
+    assert_eq!(asked(&jobs, "changelog"), 3, "2.10.96 is not in the old one");
+    assert!(matches!(c.live.changelog, Loadable::Ready(Ok(_))), "which stays in view meanwhile");
+    c.take(Outcome::Changelog(Err("offline".to_owned())));
+    assert!(matches!(c.live.changelog, Loadable::Ready(Ok(_))), "and when the new one cannot be had");
+}
+
+/// A settings file of its own in a scratch folder, with one setting that is not the default.
+fn settings_file(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("pluginkeeper-ui-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mine = pluginkeeper_core::Document { check_hours: 24, start_with_windows: false, ..Default::default() };
+    std::fs::write(folder.join("settings.json"), pluginkeeper_core::write(&mine, "test").unwrap()).unwrap();
+    folder.join("settings.json")
+}
+
+fn hours_in(file: &std::path::Path) -> u32 {
+    pluginkeeper_core::read(&std::fs::read(file).unwrap()).unwrap().check_hours
+}
+
+/// Holds a file as a backup program might: nobody else may read it, though it may be replaced.
+fn hold(file: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// FILE_SHARE_DELETE.
+    const SHARE_DELETE: u32 = 4;
+    std::fs::OpenOptions::new().read(true).share_mode(SHARE_DELETE).open(file).unwrap()
+}
+
+#[test]
+fn settings_that_cannot_be_read_at_the_start_are_not_replaced_by_the_defaults() {
+    let file = settings_file("held");
+    let held = hold(&file);
+    let (backend, jobs) = Backend::recording();
+    let mut c = Controller::open(file.clone(), backend);
+    c.tick();
+    assert_eq!(asked(&jobs, "autostart"), 0, "nothing is done by settings that are not the user's");
+    c.run(commands::SET_RESTART_NOTICE, json!({ "on": false }));
+    assert!(c.live.notices.iter().any(|(text, _)| text.contains("not saved")), "{:?}", c.live.notices);
+    drop(held);
+    assert_eq!(hours_in(&file), 24);
+    std::thread::sleep(Duration::from_millis(2100));
+    c.tick();
+    assert_eq!(c.session.document().check_hours, 24, "read as soon as it can be");
+    assert!(!c.session.document().start_with_windows);
+    c.run(commands::SET_CHECK_HOURS, json!({ "hours": 12 }));
+    assert_eq!(hours_in(&file), 12, "and saved to again");
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn a_change_from_outside_is_taken_over_even_when_the_file_is_held_at_first() {
+    let file = settings_file("outside");
+    let (backend, _) = Backend::recording();
+    let mut c = Controller::open(file.clone(), backend);
+    assert_eq!(c.session.document().check_hours, 24);
+    let other = pluginkeeper_core::Document { check_hours: 3, ..Default::default() };
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&file, pluginkeeper_core::write(&other, "test").unwrap()).unwrap();
+    let held = hold(&file);
+    c.tick();
+    assert_eq!(c.session.document().check_hours, 24);
+    drop(held);
+    std::thread::sleep(Duration::from_millis(2100));
+    c.tick();
+    assert_eq!(c.session.document().check_hours, 3);
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+/// A hidden, installed copy with its tasks set up, and a new version of it on offer.
+fn with_app_update(last_installation: Option<(Version, bool, SystemTime)>) -> (Controller, Arc<Mutex<Vec<&'static str>>>) {
+    use pluginkeeper_typora::elevated::TaskState;
+    let (mut c, jobs) = recording();
+    c.window_visible = false;
+    if let Some((version, succeeded, when)) = last_installation {
+        c.app_installation(version, succeeded, when);
+    }
+    c.take(Outcome::Tasks(TaskState { repair: true, update: true, start: true }));
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    c.take(Outcome::AppChecked(Ok(fixture::release(Version::new(99, 0, 0)))));
+    c.tick();
+    (c, jobs)
+}
+
+#[test]
+fn an_update_of_the_app_that_failed_is_not_installed_again_and_again() {
+    let new = Version::new(99, 0, 0);
+    let (now, hour) = (SystemTime::now(), Duration::from_secs(60 * 60));
+    let (_, jobs) = with_app_update(None);
+    assert_eq!(asked(&jobs, "installApp"), 1);
+    // The installer failed, the helper started the old version again. Trying at once would close
+    // and start the app every minute.
+    let (mut c, jobs) = with_app_update(Some((new, false, now - hour)));
+    assert_eq!(asked(&jobs, "installApp"), 0);
+    assert!(c.attention().is_some_and(|text| text.contains("99.0.0")), "it is left to the user");
+    c.install_app_update();
+    assert_eq!(asked(&jobs, "installApp"), 1, "who may try at any time");
+    for (case, last) in [
+        ("a day later", (new, false, now - 25 * hour)),
+        ("a newer version than the one that failed", (Version::new(98, 0, 0), false, now - hour)),
+        ("the last one worked", (new, true, now - hour)),
+    ] {
+        assert_eq!(asked(&with_app_update(Some(last)).1, "installApp"), 1, "{case}");
+    }
+}
+
+#[test]
+fn an_update_of_the_app_that_never_arrives_is_noticed() {
+    let (mut c, jobs) = with_app_update(None);
+    c.take(Outcome::AppInstallStarted(Ok(())));
+    c.tick();
+    assert_eq!(asked(&jobs, "installApp"), 1);
+    assert_eq!(c.live.app.available(), None, "it is being installed");
+    c.checks_due_now();
+    c.tick();
+    assert!(c.live.log.iter().any(|line| line.text.contains("did not finish")));
+    assert_eq!(c.live.failure, None, "started by itself: tried again by itself");
+    // Started by a click: the user is told.
+    c.take(Outcome::AppChecked(Ok(fixture::release(Version::new(99, 0, 0)))));
+    c.window_visible = true;
+    c.install_app_update();
+    c.take(Outcome::AppInstallStarted(Ok(())));
+    c.checks_due_now();
+    c.tick();
+    assert!(c.live.failure.as_deref().is_some_and(|text| text.contains("did not finish")));
+    c.take(Outcome::AppChecked(Ok(fixture::release(Version::new(99, 0, 0)))));
+    c.install_app_update();
+    assert_eq!(asked(&jobs, "installApp"), 3, "and may try again");
+}
+
+#[test]
+fn a_loader_the_user_took_out_is_not_reported_as_missing() {
+    let (mut c, _) = recording();
+    c.run(commands::SET_REPAIR, json!({ "mode": "notify" }));
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    c.restore("window-1.14.18-20261130-234500.html");
+    c.take(Outcome::Restored(Ok(Done { message: "put back".to_owned(), changed: true })));
+    c.take(Outcome::Status(Box::new(fixture::after_typora_update())));
+    assert_eq!(c.attention(), None);
+    assert!(!c.live.log.iter().any(|line| line.text.contains("a Typora update replaced")));
+    // Repaired, and then lost to a real Typora update.
+    c.take(Outcome::Repaired(Ok(Done { message: "written".to_owned(), changed: true })));
+    c.take(Outcome::Status(Box::new(fixture::active())));
+    c.take(Outcome::Status(Box::new(fixture::after_typora_update())));
+    assert!(c.attention().is_some());
+}
+
 // --- The window ---------------------------------------------------------------------------
 
 fn harness(status: Option<Status>) -> Harness<'static, App> {
@@ -344,4 +582,36 @@ fn the_folder_field_shows_a_folder_set_elsewhere_while_nobody_types_in_it() {
     harness.state_mut().run(commands::UNDO, serde_json::Value::Null);
     harness.run();
     assert_eq!(shown(&harness).as_deref().unwrap_or_default(), "", "an undo shows in the field too");
+}
+
+#[test]
+fn undo_while_typing_a_filter_does_not_take_back_a_setting() {
+    let mut harness = harness(Some(fixture::active()));
+    let on = |harness: &Harness<'_, App>| App::lock(&harness.state().controller).session.document().start_with_windows;
+    harness.get_by_label("Start with Windows").click();
+    harness.run();
+    assert!(!on(&harness));
+    harness.get(By::new().role(egui::Role::TextInput)).focus();
+    harness.run();
+    harness.get(By::new().role(egui::Role::TextInput)).type_text("wiki");
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert!(!on(&harness), "the setting stays; the undo meant the typed text");
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert!(on(&harness), "outside a text field it undoes the setting");
+}
+
+#[test]
+fn a_changelog_that_could_not_be_loaded_offers_to_try_again() {
+    use pluginkeeper_ui_egui::app::DockTab;
+    let mut harness = harness(Some(fixture::active()));
+    App::lock(&harness.state().controller).take(Outcome::Changelog(Err("No connection to the server could be made.".to_owned())));
+    harness.state_mut().show_tab(DockTab::Changelog);
+    harness.run();
+    harness.get_by_label("Load the changelog again").click();
+    harness.run();
 }
